@@ -1,11 +1,12 @@
 #!/usr/bin/env zsh
 # Builds a 100% self-contained, relocatable macOS GUI App: Course2Notion.app
-# Bundles Python source + prompts + .venv inside Contents/Resources/app/
+# Optional: pass --dmg as 2nd arg to also generate Course2Notion-v4.0.0-arm64.dmg installer
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Course2Notion.app"
 OUT_DIR="${1:-$PROJECT_DIR}"
+MAKE_DMG="${2:-}"
 APP_PATH="$OUT_DIR/$APP_NAME"
 ICON_ICNS="$PROJECT_DIR/assets/AppIcon.icns"
 BUILD_TMP="$PROJECT_DIR/work/_build_app"
@@ -14,9 +15,10 @@ mkdir -p "$BUILD_TMP" "$OUT_DIR"
 rm -rf "$APP_PATH"
 mkdir -p "$APP_PATH/Contents/MacOS"
 mkdir -p "$APP_PATH/Contents/Resources/app"
+mkdir -p "$APP_PATH/Contents/Resources/bin"
 
 # 1. Copy clean application source into bundle
-for pyfile in main.py gui_app.py config.py utils.py icloud_locator.py doc_parser.py media_processor.py ear_transcriber.py eye_analyzer.py exporter.py note_synthesizer.py notion_sync.py; do
+for pyfile in main.py gui_app.py config.py utils.py providers.py icloud_locator.py doc_parser.py media_processor.py ear_transcriber.py eye_analyzer.py exporter.py note_synthesizer.py notion_sync.py; do
   if [[ -f "$PROJECT_DIR/$pyfile" ]]; then
     cp "$PROJECT_DIR/$pyfile" "$APP_PATH/Contents/Resources/app/"
   fi
@@ -26,7 +28,7 @@ cp "$PROJECT_DIR/requirements.txt" "$APP_PATH/Contents/Resources/app/"
 
 # 2. Bundle virtual environment inside the .app
 if [[ -d "$PROJECT_DIR/.venv" ]]; then
-  echo "📦 正在将 Python 虚拟环境打包进 Course2Notion.app 内部..."
+  echo "📦 正在将 Python 运行环境打包进 Course2Notion.app 内部..."
   cp -R "$PROJECT_DIR/.venv" "$APP_PATH/Contents/Resources/app/.venv"
   find "$APP_PATH/Contents/Resources/app/.venv" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 else
@@ -34,7 +36,17 @@ else
   exit 1
 fi
 
-# 3. Compile relocatable native Mach-O launcher using _NSGetExecutablePath
+# 3. Bundle static ffmpeg/ffprobe if placed in ./bin/ (or symlink/copy local binaries for self-contained use)
+if [[ -f "$PROJECT_DIR/bin/ffmpeg" ]]; then
+  cp "$PROJECT_DIR/bin/ffmpeg" "$APP_PATH/Contents/Resources/bin/ffmpeg"
+  chmod +x "$APP_PATH/Contents/Resources/bin/ffmpeg"
+fi
+if [[ -f "$PROJECT_DIR/bin/ffprobe" ]]; then
+  cp "$PROJECT_DIR/bin/ffprobe" "$APP_PATH/Contents/Resources/bin/ffprobe"
+  chmod +x "$APP_PATH/Contents/Resources/bin/ffprobe"
+fi
+
+# 4. Compile relocatable native Mach-O launcher using _NSGetExecutablePath
 LAUNCHER_C="$BUILD_TMP/_launcher.c"
 cat <<'EOF' > "$LAUNCHER_C"
 #include <mach-o/dyld.h>
@@ -66,13 +78,19 @@ int main(int argc, char *argv[]) {
     char app_dir[PATH_MAX];
     snprintf(app_dir, sizeof(app_dir), "%s/Resources/app", contents_dir);
 
+    char bin_dir[PATH_MAX];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/Resources/bin", contents_dir);
+
+    char path_env[PATH_MAX * 2];
+    snprintf(path_env, sizeof(path_env), "%s:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", bin_dir);
+
     char python_bin[PATH_MAX];
     snprintf(python_bin, sizeof(python_bin), "%s/.venv/bin/python", app_dir);
 
     char gui_script[PATH_MAX];
     snprintf(gui_script, sizeof(gui_script), "%s/gui_app.py", app_dir);
 
-    setenv("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", 1);
+    setenv("PATH", path_env, 1);
     setenv("PYTHONUNBUFFERED", "1", 1);
     chdir(app_dir);
 
@@ -95,12 +113,12 @@ EOF
 clang -O2 -o "$APP_PATH/Contents/MacOS/Course2Notion" "$LAUNCHER_C"
 rm -rf "$BUILD_TMP"
 
-# 4. Embed custom Retina AppIcon.icns
+# 5. Embed custom Retina C2N AppIcon.icns
 if [[ -f "$ICON_ICNS" ]]; then
   cp "$ICON_ICNS" "$APP_PATH/Contents/Resources/AppIcon.icns"
 fi
 
-# 5. Write Info.plist
+# 6. Write Info.plist
 cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -123,9 +141,9 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.0.0</string>
+  <string>4.0.0</string>
   <key>CFBundleVersion</key>
-  <string>3</string>
+  <string>4</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -157,3 +175,15 @@ codesign --force --sign - "$APP_PATH"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_PATH"
 touch "$APP_PATH"
 echo "✅ 已打包独立版 Course2Notion.app: $APP_PATH"
+
+if [[ "$MAKE_DMG" == "--dmg" ]]; then
+  DMG_STAGE="$PROJECT_DIR/work/_dmg_stage"
+  DMG_OUT="$OUT_DIR/Course2Notion-v4.0.0-arm64.dmg"
+  rm -rf "$DMG_STAGE" "$DMG_OUT"
+  mkdir -p "$DMG_STAGE"
+  cp -R "$APP_PATH" "$DMG_STAGE/"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  hdiutil create -volname "Course2Notion v4.0" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  rm -rf "$DMG_STAGE"
+  echo "💿 已生成 macOS 安装包: $DMG_OUT"
+fi

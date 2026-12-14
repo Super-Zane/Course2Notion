@@ -34,6 +34,12 @@ from icloud_locator import locate_icloud_test_files
 from media_processor import load_cached_manifest, process_audio_only, process_media
 from note_synthesizer import list_available_llm_targets, synthesize_notes_multi
 from notion_sync import push_markdown_to_notion
+from providers import (
+    delete_provider,
+    fetch_remote_models,
+    load_providers,
+    upsert_provider,
+)
 from utils import (
     AUDIO_EXTENSIONS,
     DOC_EXTENSIONS,
@@ -689,10 +695,74 @@ class Course2NotionAPI:
         chosen = result[0] if isinstance(result, (list, tuple)) else str(result)
         return {"ok": True, "path": chosen}
 
+    # ------------------------------------------------------------------
+    # Universal Provider Hub APIs (OpenAI / Anthropic Claude / Gemini)
+    # ------------------------------------------------------------------
+    def get_providers(self) -> List[Dict[str, Any]]:
+        self.settings = Settings.load()
+        return load_providers(self.settings)
+
+    def save_provider(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            self.settings = Settings.load()
+            provs = upsert_provider(entry, self.settings)
+            return {"ok": True, "providers": provs}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def remove_provider(self, provider_id: str) -> Dict[str, Any]:
+        try:
+            self.settings = Settings.load()
+            provs = delete_provider(provider_id, self.settings)
+            return {"ok": True, "providers": provs}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def fetch_provider_models(self, protocol: str, base_url: str, api_key: str) -> Dict[str, Any]:
+        try:
+            models = fetch_remote_models(protocol, base_url, api_key)
+            return {"ok": True, "models": models}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def get_role_options(self) -> Dict[str, Any]:
+        """Return dynamic selectable Ear and Eye options combining built-ins + custom providers."""
+        self.settings = Settings.load()
+        provs = load_providers(self.settings)
+
+        ear_opts = [
+            {"value": "assemblyai", "label": "🎧 AssemblyAI（默认免费，中德英句内混说极准）"},
+            {"value": "deepgram", "label": "🎧 Deepgram Nova-3（备选免费）"},
+        ]
+        eye_opts = [
+            {"value": "gemini_pool", "label": "👁️ Gemini 免费层模型池（默认，视频直传 + 拥堵秒切）"},
+        ]
+
+        for p in provs:
+            if not p.get("enabled", True) or not p.get("api_key"):
+                continue
+            pid = p["id"]
+            pname = p.get("name") or pid
+            proto = p.get("protocol", "openai")
+            roles = p.get("roles") or []
+            for m in p.get("models") or []:
+                if "ear" in roles and proto == "openai":
+                    ear_opts.append(
+                        {"value": f"prov:{pid}:{m}", "label": f"🎧 [{pname}] {m} (OpenAI 兼容 ASR)"}
+                    )
+                if "eye" in roles and proto in ("openai", "anthropic", "gemini"):
+                    proto_tag = "Claude 视觉" if proto == "anthropic" else ("Gemini" if proto == "gemini" else "OpenAI 视觉")
+                    eye_opts.append(
+                        {"value": f"prov:{pid}:{m}", "label": f"👁️ [{pname}] {m} ({proto_tag})"}
+                    )
+
+        return {"ear": ear_opts, "eye": eye_opts}
+
     def get_settings(self) -> Dict[str, Any]:
         self.settings = Settings.load()
         return {
             "ear_provider": self.settings.ear_provider,
+            "eye_provider": self.settings.eye_provider,
             "assemblyai_api_key": self.settings.assemblyai_api_key,
             "assemblyai_speech_models": ",".join(self.settings.assemblyai_speech_models),
             "deepgram_api_key": self.settings.deepgram_api_key,
@@ -720,7 +790,8 @@ class Course2NotionAPI:
     def save_settings(self, form: Dict[str, Any]) -> Dict[str, Any]:
         try:
             updates = {
-                "EAR_PROVIDER": str(form.get("ear_provider", "assemblyai")).strip().lower(),
+                "EAR_PROVIDER": str(form.get("ear_provider", "assemblyai")).strip(),
+                "EYE_PROVIDER": str(form.get("eye_provider", "gemini_pool")).strip(),
                 "ASSEMBLYAI_API_KEY": str(form.get("assemblyai_api_key", "")).strip(),
                 "ASSEMBLYAI_SPEECH_MODELS": str(form.get("assemblyai_speech_models", "assemblyai-stt-3-7,universal-2")).strip(),
                 "DEEPGRAM_API_KEY": str(form.get("deepgram_api_key", "")).strip(),
@@ -1085,30 +1156,80 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <div class="form-grid">
-        <div class="form-section-title">1. 专职耳朵（多语种语音听写 ASR）</div>
+        <div class="form-section-title">1. 角色自由分配（自由选择任意服务商作为耳朵 / 眼睛）</div>
+        <div class="form-field full">
+          <label>🎧 专职耳朵（语音听写 ASR — 可选内置或下方添加的任意 OpenAI 兼容服务商）</label>
+          <select id="setEarProvider"></select>
+        </div>
+        <div class="form-field full">
+          <label>👁️ 专职眼睛（画面 PPT/板书识别 — 可选 Gemini 免费池或下方任意 OpenAI / Claude 视觉模型）</label>
+          <select id="setEyeProvider"></select>
+        </div>
+
+        <div class="form-section-title">2. 通用多模型服务商管理（支持无限添加 OpenAI / Claude / Gemini 协议 API Key）</div>
+        <div class="form-field full">
+          <div id="providerList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:10px;"></div>
+          <div style="border:1px dashed rgba(79,70,229,0.35); border-radius:12px; padding:12px; background:rgba(79,70,229,0.03);">
+            <div style="font-size:12.5px; font-weight:700; margin-bottom:8px;" id="provFormTitle">➕ 添加新服务商（支持官方或任意中转站 / OpenRouter / DeepSeek / Claude / Kimi / Qwen）</div>
+            <input type="hidden" id="provId" />
+            <div class="form-grid">
+              <div class="form-field">
+                <label>服务商名称</label>
+                <input type="text" id="provName" placeholder="例如：我的 Claude / OpenAI 中转 / DeepSeek" />
+              </div>
+              <div class="form-field">
+                <label>API 协议类型</label>
+                <select id="provProto" onchange="onProtoChange()">
+                  <option value="openai">OpenAI 兼容协议 (/v1/chat/completions)</option>
+                  <option value="anthropic">Anthropic Claude 协议 (/v1/messages)</option>
+                  <option value="gemini">Google Gemini 原生协议</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>Base URL（Gemini 原生可留空）</label>
+                <input type="text" id="provBaseUrl" placeholder="https://api.openai.com/v1" />
+              </div>
+              <div class="form-field">
+                <label>API Key</label>
+                <input type="password" class="secret-input" id="provApiKey" placeholder="sk-... / sk-ant-... / AIza..." />
+              </div>
+              <div class="form-field full">
+                <label>自定义模型列表（逗号分隔，或点右侧自动拉取）</label>
+                <div style="display:flex; gap:8px;">
+                  <input type="text" id="provModels" style="flex:1;" placeholder="gpt-4.1, gpt-4o, whisper-1 或 claude-sonnet-4-20250514" />
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="fetchRemoteModelsUI()">🔍 自动拉取模型</button>
+                </div>
+              </div>
+              <div class="form-field full" style="flex-direction:row; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+                <div style="display:flex; gap:14px; font-size:12px;">
+                  <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="provRoleNote" checked /> ✍️ 笔记生成/对比</label>
+                  <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="provRoleEye" checked /> 👁️ 专职眼睛</label>
+                  <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="provRoleEar" /> 🎧 专职耳朵(ASR)</label>
+                </div>
+                <div style="display:flex; gap:6px;">
+                  <button type="button" class="btn btn-secondary btn-xs" onclick="resetProvForm()">重置</button>
+                  <button type="button" class="btn btn-primary btn-xs" onclick="saveProviderUI()">💾 保存此服务商</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-section-title">3. 内置免费层耳朵 / 眼睛默认密钥与抽帧参数</div>
         <div class="form-field">
-          <label>ASR 引擎</label>
-          <select id="setEarProvider">
-            <option value="assemblyai">AssemblyAI（默认，中德英句内混说极准）</option>
-            <option value="deepgram">Deepgram Nova-3（备选）</option>
-          </select>
+          <label>AssemblyAI API Key（默认免费耳朵）</label>
+          <input type="password" class="secret-input" id="setAaiKey" placeholder="填入 AssemblyAI 免费 API Key" />
         </div>
         <div class="form-field">
           <label>AssemblyAI Speech Models</label>
           <input type="text" id="setAaiModels" />
         </div>
-        <div class="form-field full">
-          <label>AssemblyAI API Key</label>
-          <input type="password" class="secret-input" id="setAaiKey" placeholder="填入 AssemblyAI 免费 API Key" />
-        </div>
-        <div class="form-field full">
-          <label>Deepgram API Key（可选备选）</label>
+        <div class="form-field">
+          <label>Deepgram API Key（备选免费耳朵）</label>
           <input type="password" class="secret-input" id="setDgKey" placeholder="切换 Deepgram 时填写" />
         </div>
-
-        <div class="form-section-title">2. 专职眼睛（纯画面视觉识别 + 智能场景抽帧）</div>
-        <div class="form-field full">
-          <label>Gemini API Key（Google AI Studio 免费层即可）</label>
+        <div class="form-field">
+          <label>Gemini API Key（默认免费眼睛池）</label>
           <input type="password" class="secret-input" id="setGeminiKey" placeholder="填入 Gemini API Key" />
         </div>
         <div class="form-field full">
@@ -1133,42 +1254,13 @@ HTML_UI = r"""<!DOCTYPE html>
           <label>长视频切片时长（分钟）</label>
           <input type="text" id="setChunkMin" placeholder="30" />
         </div>
-
-        <div class="form-section-title">3. 可选：多模型直出笔记与对比（按需填写）</div>
-        <div class="form-field">
-          <label>DeepSeek API Key</label>
-          <input type="password" class="secret-input" id="setDeepseekKey" placeholder="支持 deepseek-chat / deepseek-reasoner" />
-        </div>
-        <div class="form-field">
-          <label>OpenAI API Key</label>
-          <input type="password" class="secret-input" id="setOpenaiKey" placeholder="sk-..." />
-        </div>
-        <div class="form-field">
-          <label>OpenAI Base URL</label>
-          <input type="text" id="setOpenaiBase" placeholder="https://api.openai.com/v1" />
-        </div>
-        <div class="form-field">
-          <label>OpenAI 模型名</label>
-          <input type="text" id="setOpenaiModel" placeholder="gpt-4.1" />
-        </div>
-        <div class="form-field">
-          <label>自定义 OpenAI 兼容 API Base URL（OpenRouter / Qwen / Kimi）</label>
-          <input type="text" id="setCustomBase" placeholder="https://openrouter.ai/api/v1" />
-        </div>
-        <div class="form-field">
-          <label>自定义兼容 API Key</label>
-          <input type="password" class="secret-input" id="setCustomKey" />
-        </div>
-        <div class="form-field">
-          <label>自定义兼容模型名</label>
-          <input type="text" id="setCustomModel" placeholder="anthropic/claude-sonnet-4" />
-        </div>
         <div class="form-field">
           <label>合并包切分字数阈值</label>
           <input type="text" id="setMaxChars" placeholder="24000" />
         </div>
+        <div class="form-field"></div>
 
-        <div class="form-section-title">4. 可选：Notion API 一键同步</div>
+        <div class="form-section-title">4. 可选：Notion API 一键同步 & 输出目录</div>
         <div class="form-field">
           <label>Notion Integration Token (NOTION_API_KEY)</label>
           <input type="password" class="secret-input" id="setNotionKey" placeholder="ntn_... 或 secret_..." />
@@ -1523,9 +1615,142 @@ HTML_UI = r"""<!DOCTYPE html>
   function closePreview() { document.getElementById('previewModal').classList.remove('open'); }
   function openFile(path) { window.pywebview.api.open_file_default(path); }
 
+  let cachedProviders = [];
+
+  function onProtoChange() {
+    const proto = document.getElementById('provProto').value;
+    const urlEl = document.getElementById('provBaseUrl');
+    const modEl = document.getElementById('provModels');
+    if (proto === 'openai') {
+      if (!urlEl.value || urlEl.value.includes('anthropic')) urlEl.value = 'https://api.openai.com/v1';
+      if (!modEl.value) modEl.value = 'gpt-4.1, gpt-4o';
+    } else if (proto === 'anthropic') {
+      if (!urlEl.value || urlEl.value.includes('openai')) urlEl.value = 'https://api.anthropic.com/v1';
+      if (!modEl.value) modEl.value = 'claude-sonnet-4-20250514, claude-3-7-sonnet-20250219';
+    } else if (proto === 'gemini') {
+      urlEl.value = '';
+      if (!modEl.value) modEl.value = 'gemini-3.8-flash, gemini-3.5-flash-lite';
+    }
+  }
+
+  function resetProvForm() {
+    document.getElementById('provId').value = '';
+    document.getElementById('provName').value = '';
+    document.getElementById('provProto').value = 'openai';
+    document.getElementById('provBaseUrl').value = 'https://api.openai.com/v1';
+    document.getElementById('provApiKey').value = '';
+    document.getElementById('provModels').value = '';
+    document.getElementById('provRoleNote').checked = true;
+    document.getElementById('provRoleEye').checked = true;
+    document.getElementById('provRoleEar').checked = false;
+    document.getElementById('provFormTitle').textContent = '➕ 添加新服务商（支持官方或任意中转站 / OpenRouter / DeepSeek / Claude / Kimi / Qwen）';
+  }
+
+  function editProviderUI(pid) {
+    const p = cachedProviders.find(x => x.id === pid);
+    if (!p) return;
+    document.getElementById('provId').value = p.id;
+    document.getElementById('provName').value = p.name || '';
+    document.getElementById('provProto').value = p.protocol || 'openai';
+    document.getElementById('provBaseUrl').value = p.base_url || '';
+    document.getElementById('provApiKey').value = p.api_key || '';
+    document.getElementById('provModels').value = (p.models || []).join(', ');
+    const roles = p.roles || [];
+    document.getElementById('provRoleNote').checked = roles.includes('note');
+    document.getElementById('provRoleEye').checked = roles.includes('eye');
+    document.getElementById('provRoleEar').checked = roles.includes('ear');
+    document.getElementById('provFormTitle').textContent = '✏️ 正在编辑服务商：' + p.name;
+  }
+
+  function renderProvidersList(provs) {
+    cachedProviders = provs || [];
+    const box = document.getElementById('providerList');
+    if (!cachedProviders.length) {
+      box.innerHTML = '<div style="font-size:12px; color:var(--muted);">尚未添加自定义服务商，可在下方自由添加任意 OpenAI / Claude / Gemini 兼容 API Key。</div>';
+      return;
+    }
+    const protoMap = { openai: 'OpenAI 兼容', anthropic: 'Claude 协议', gemini: 'Gemini 原生' };
+    box.innerHTML = cachedProviders.map(p => {
+      const roles = (p.roles || []).map(r => r === 'note' ? '✍️笔记' : (r === 'eye' ? '👁️眼睛' : '🎧耳朵')).join(' ');
+      return `
+        <div class="file-row">
+          <div class="file-left" style="flex-wrap:wrap;">
+            <span class="kind-tag kind-video">${protoMap[p.protocol] || p.protocol}</span>
+            <strong style="font-size:13px;">${esc(p.name)}</strong>
+            <span class="file-meta">${esc((p.models || []).slice(0, 4).join(', '))}${(p.models || []).length > 4 ? ' ...' : ''}</span>
+            <span class="file-meta">· ${roles}</span>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="btn btn-secondary btn-xs" onclick="editProviderUI('${escJs(p.id)}')">编辑</button>
+            <button type="button" class="btn btn-ghost btn-xs" onclick="removeProviderUI('${escJs(p.id)}')">删除</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function saveProviderUI() {
+    const roles = [];
+    if (document.getElementById('provRoleNote').checked) roles.push('note');
+    if (document.getElementById('provRoleEye').checked) roles.push('eye');
+    if (document.getElementById('provRoleEar').checked) roles.push('ear');
+    const res = await window.pywebview.api.save_provider({
+      id: document.getElementById('provId').value,
+      name: document.getElementById('provName').value,
+      protocol: document.getElementById('provProto').value,
+      base_url: document.getElementById('provBaseUrl').value,
+      api_key: document.getElementById('provApiKey').value,
+      models: document.getElementById('provModels').value,
+      roles: roles,
+      enabled: true,
+    });
+    if (!res.ok) return showToast('❌ ' + res.error);
+    renderProvidersList(res.providers);
+    resetProvForm();
+    await refreshRoleSelectors();
+    showToast('✅ 服务商已保存，角色与模型池已即时更新！');
+  }
+
+  async function removeProviderUI(pid) {
+    const res = await window.pywebview.api.remove_provider(pid);
+    if (!res.ok) return showToast('❌ ' + res.error);
+    renderProvidersList(res.providers);
+    await refreshRoleSelectors();
+    showToast('🗑️ 已删除服务商');
+  }
+
+  async function fetchRemoteModelsUI() {
+    const proto = document.getElementById('provProto').value;
+    const baseUrl = document.getElementById('provBaseUrl').value;
+    const apiKey = document.getElementById('provApiKey').value;
+    showToast('🔍 正在拉取远程模型列表...');
+    const res = await window.pywebview.api.fetch_provider_models(proto, baseUrl, apiKey);
+    if (!res.ok) return showToast('❌ 拉取失败：' + res.error);
+    const picked = (res.models || []).slice(0, 12);
+    document.getElementById('provModels').value = picked.join(', ');
+    showToast(`✅ 拉取成功，已填入前 ${picked.length} 个模型（可手动精简）`);
+  }
+
+  async function refreshRoleSelectors(selectedEar, selectedEye) {
+    const opts = await window.pywebview.api.get_role_options();
+    const earEl = document.getElementById('setEarProvider');
+    const eyeEl = document.getElementById('setEyeProvider');
+    const curEar = selectedEar || earEl.value || 'assemblyai';
+    const curEye = selectedEye || eyeEl.value || 'gemini_pool';
+
+    earEl.innerHTML = (opts.ear || []).map(o => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('');
+    eyeEl.innerHTML = (opts.eye || []).map(o => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('');
+    earEl.value = curEar;
+    eyeEl.value = curEye;
+  }
+
   async function loadSettings() {
-    const s = await window.pywebview.api.get_settings();
-    document.getElementById('setEarProvider').value = s.ear_provider || 'assemblyai';
+    const [s, provs] = await Promise.all([
+      window.pywebview.api.get_settings(),
+      window.pywebview.api.get_providers(),
+    ]);
+    renderProvidersList(provs);
+    await refreshRoleSelectors(s.ear_provider || 'assemblyai', s.eye_provider || 'gemini_pool');
     document.getElementById('setAaiModels').value = s.assemblyai_speech_models || '';
     document.getElementById('setAaiKey').value = s.assemblyai_api_key || '';
     document.getElementById('setDgKey').value = s.deepgram_api_key || '';
@@ -1536,13 +1761,6 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('setEyeFps').value = s.eye_fps || '0.25';
     document.getElementById('setChunkMin').value = s.chunk_minutes || '30';
     document.getElementById('setMaxChars').value = s.max_merged_chars || '24000';
-    document.getElementById('setDeepseekKey').value = s.deepseek_api_key || '';
-    document.getElementById('setOpenaiKey').value = s.openai_api_key || '';
-    document.getElementById('setOpenaiBase').value = s.openai_base_url || 'https://api.openai.com/v1';
-    document.getElementById('setOpenaiModel').value = s.openai_model || 'gpt-4.1';
-    document.getElementById('setCustomBase').value = s.custom_llm_base_url || '';
-    document.getElementById('setCustomKey').value = s.custom_llm_api_key || '';
-    document.getElementById('setCustomModel').value = s.custom_llm_model || '';
     document.getElementById('setNotionKey').value = s.notion_api_key || '';
     document.getElementById('setNotionParent').value = s.notion_parent_page_id || '';
     document.getElementById('setOutputDir').value = s.output_dir || '';
@@ -1560,6 +1778,7 @@ HTML_UI = r"""<!DOCTYPE html>
   async function saveSettings() {
     const res = await window.pywebview.api.save_settings({
       ear_provider: document.getElementById('setEarProvider').value,
+      eye_provider: document.getElementById('setEyeProvider').value,
       assemblyai_speech_models: document.getElementById('setAaiModels').value,
       assemblyai_api_key: document.getElementById('setAaiKey').value,
       deepgram_api_key: document.getElementById('setDgKey').value,
@@ -1570,13 +1789,6 @@ HTML_UI = r"""<!DOCTYPE html>
       eye_fps: document.getElementById('setEyeFps').value,
       chunk_minutes: document.getElementById('setChunkMin').value,
       max_merged_chars: document.getElementById('setMaxChars').value,
-      deepseek_api_key: document.getElementById('setDeepseekKey').value,
-      openai_api_key: document.getElementById('setOpenaiKey').value,
-      openai_base_url: document.getElementById('setOpenaiBase').value,
-      openai_model: document.getElementById('setOpenaiModel').value,
-      custom_llm_base_url: document.getElementById('setCustomBase').value,
-      custom_llm_api_key: document.getElementById('setCustomKey').value,
-      custom_llm_model: document.getElementById('setCustomModel').value,
       notion_api_key: document.getElementById('setNotionKey').value,
       notion_parent_page_id: document.getElementById('setNotionParent').value,
       output_dir: document.getElementById('setOutputDir').value,

@@ -268,6 +268,110 @@ def _transcribe_deepgram(
     return md, meta
 
 
+def _transcribe_openai_compat_provider(
+    audio_path: Path,
+    total_duration: float,
+    provider_spec: str,
+    settings: Settings,
+) -> Tuple[str, Dict[str, Any]]:
+    """Transcribe audio via any OpenAI-compatible /audio/transcriptions provider (auto-chunks >20MB)."""
+    import subprocess
+    from providers import get_provider_by_id
+
+    rest = provider_spec[len("prov:") :]
+    pid, _, model = rest.partition(":")
+    prov = get_provider_by_id(pid, settings)
+    if not prov:
+        raise ValueError(f"未找到自定义耳朵服务商: {pid}")
+    api_key = prov.get("api_key", "")
+    if not api_key:
+        raise ValueError(f"服务商 {prov.get('name')} 未配置 API Key")
+    base_url = (prov.get("base_url") or "https://api.openai.com/v1").rstrip("/")
+    endpoint = f"{base_url}/audio/transcriptions"
+    force_hours = total_duration >= 3600
+
+    # Split audio into 20-minute chunks if file > 20 MB (OpenAI Whisper limit is 25 MB)
+    seg_dir = audio_path.parent / "_ear_segs"
+    seg_files: List[Tuple[Path, float]] = []
+    if audio_path.stat().st_size > 20 * 1024 * 1024:
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        seg_len = 1200.0  # 20 min
+        offset = 0.0
+        idx = 1
+        while offset < total_duration - 0.5:
+            out_seg = seg_dir / f"seg_{idx:02d}.mp3"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{offset:.2f}", "-i", str(audio_path),
+                    "-t", f"{seg_len:.2f}", "-c", "copy", str(out_seg),
+                ],
+                check=True,
+            )
+            seg_files.append((out_seg, offset))
+            offset += seg_len
+            idx += 1
+    else:
+        seg_files.append((audio_path, 0.0))
+
+    lines: List[str] = []
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    with httpx.Client(timeout=httpx.Timeout(240.0)) as client:
+        for seg_path, seg_offset in seg_files:
+            console.print(
+                f"[cyan]🎧 [{prov.get('name')}/{model}] 正在听写音频分段:[/cyan] {seg_path.name}"
+            )
+            with seg_path.open("rb") as f:
+                files = {"file": (seg_path.name, f, "audio/mpeg")}
+                data = {"model": model, "response_format": "verbose_json"}
+                resp = _request_with_retry(
+                    client, "POST", endpoint, headers=headers, files=files, data=data
+                )
+                if resp.status_code == 400 and "verbose_json" in resp.text:
+                    f.seek(0)
+                    resp = _request_with_retry(
+                        client,
+                        "POST",
+                        endpoint,
+                        headers=headers,
+                        files={"file": (seg_path.name, f, "audio/mpeg")},
+                        data={"model": model, "response_format": "json"},
+                    )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"OpenAI 兼容 ASR 失败 (HTTP {resp.status_code}): {resp.text[:400]}")
+            res_json = resp.json()
+            segments = res_json.get("segments") or []
+            if segments:
+                for seg in segments:
+                    txt = (seg.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    ts = format_timestamp(seg_offset + float(seg.get("start", 0.0)), force_hours=force_hours)
+                    lines.append(f"{ts} {txt}")
+            else:
+                txt = (res_json.get("text") or "").strip()
+                if txt:
+                    lines.append(f"{format_timestamp(seg_offset, force_hours=force_hours)} {txt}")
+
+    header = [
+        "# 专职耳朵：课堂音频逐字稿 (01_ear_transcript)",
+        "",
+        f"> ASR 引擎：{prov.get('name')} (`{model}`, OpenAI 兼容协议)",
+        f"> 句段总数：{len(lines)}",
+        "",
+        "---",
+        "",
+    ]
+    md = "\n".join(header + lines).strip() + "\n"
+    meta = {
+        "provider": f"{prov.get('name')}:{model}",
+        "sentence_count": len(lines),
+        "char_count": len(md),
+    }
+    return md, meta
+
+
 def transcribe_ear(
     audio_path: Path,
     total_duration: float,
@@ -286,10 +390,13 @@ def transcribe_ear(
             "char_count": len(text),
         }
 
-    if settings.ear_provider == "assemblyai":
+    ep = settings.ear_provider
+    if ep.lower() == "assemblyai":
         md, meta = _transcribe_assemblyai(audio_path, total_duration, settings)
-    elif settings.ear_provider == "deepgram":
+    elif ep.lower() == "deepgram":
         md, meta = _transcribe_deepgram(audio_path, total_duration, settings)
+    elif ep.startswith("prov:"):
+        md, meta = _transcribe_openai_compat_provider(audio_path, total_duration, ep, settings)
     else:
         raise ValueError(f"不支持的 EAR_PROVIDER: {settings.ear_provider}")
 

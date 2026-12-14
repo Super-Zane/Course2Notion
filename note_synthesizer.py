@@ -1,9 +1,8 @@
-"""Multi-provider cloud LLM note synthesizer with parallel multi-model comparison."""
+"""Multi-provider cloud LLM note synthesizer (OpenAI-compat, Anthropic Claude, Google Gemini)."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -12,94 +11,61 @@ from google import genai
 from google.genai import types
 
 from config import Settings
+from providers import get_provider_by_id, load_providers
 from utils import sanitize_filename
 
 
-@dataclass
-class LLMTarget:
-    id: str
-    label: str
-    provider: str  # gemini | openai | deepgram_none | deepseek | custom
-    model: str
-    configured: bool
-
-
 def list_available_llm_targets(settings: Settings) -> List[Dict[str, Any]]:
-    """Return selectable cloud LLM targets based on configured API keys."""
-    targets: List[LLMTarget] = [
-        LLMTarget(
-            id="gemini:gemini-3.8-flash",
-            label="Gemini 3.8 Flash（免费层推荐）",
-            provider="gemini",
-            model="gemini-3.8-flash",
-            configured=bool(settings.gemini_api_key),
-        ),
-        LLMTarget(
-            id="gemini:gemini-3.5-flash-lite",
-            label="Gemini 3.5 Flash-Lite（极速免费）",
-            provider="gemini",
-            model="gemini-3.5-flash-lite",
-            configured=bool(settings.gemini_api_key),
-        ),
-        LLMTarget(
-            id="deepseek:deepseek-chat",
-            label="DeepSeek V3 (deepseek-chat)",
-            provider="deepseek",
-            model="deepseek-chat",
-            configured=bool(settings.deepseek_api_key),
-        ),
-        LLMTarget(
-            id="deepseek:deepseek-reasoner",
-            label="DeepSeek R1 (deepseek-reasoner)",
-            provider="deepseek",
-            model="deepseek-reasoner",
-            configured=bool(settings.deepseek_api_key),
-        ),
-        LLMTarget(
-            id="openai:" + (settings.openai_model or "gpt-4.1"),
-            label=f"OpenAI ({settings.openai_model or 'gpt-4.1'})",
-            provider="openai",
-            model=settings.openai_model or "gpt-4.1",
-            configured=bool(settings.openai_api_key),
-        ),
-    ]
-    if settings.custom_llm_base_url or settings.custom_llm_api_key or settings.custom_llm_model:
-        custom_model = settings.custom_llm_model or "custom-model"
-        targets.append(
-            LLMTarget(
-                id=f"custom:{custom_model}",
-                label=f"自定义兼容 API ({custom_model})",
-                provider="custom",
-                model=custom_model,
-                configured=bool(settings.custom_llm_base_url and settings.custom_llm_api_key),
-            )
-        )
-    else:
-        targets.append(
-            LLMTarget(
-                id="custom:custom-model",
-                label="自定义 OpenAI 兼容 API（OpenRouter / Qwen / Kimi / Claude）",
-                provider="custom",
-                model="custom-model",
-                configured=False,
-            )
-        )
+    """Return all selectable note-generation models from configured universal providers."""
+    targets: List[Dict[str, Any]] = []
+    seen = set()
 
-    return [
-        {
-            "id": t.id,
-            "label": t.label,
-            "provider": t.provider,
-            "model": t.model,
-            "configured": t.configured,
-        }
-        for t in targets
-    ]
+    for prov in load_providers(settings):
+        if not prov.get("enabled", True):
+            continue
+        if "note" not in (prov.get("roles") or []):
+            continue
+        configured = bool(prov.get("api_key"))
+        pid = prov["id"]
+        pname = prov.get("name") or pid
+        proto = prov.get("protocol", "openai")
+        for model in prov.get("models") or []:
+            tid = f"prov:{pid}:{model}"
+            if tid in seen:
+                continue
+            seen.add(tid)
+            targets.append(
+                {
+                    "id": tid,
+                    "label": f"[{pname}] {model}",
+                    "provider_name": pname,
+                    "protocol": proto,
+                    "model": model,
+                    "configured": configured,
+                }
+            )
+
+    # Always include built-in Gemini fallback if GEMINI_API_KEY exists and no Gemini provider was listed
+    if settings.gemini_api_key and not any(t["protocol"] == "gemini" for t in targets):
+        for model in settings.gemini_eye_models[:2]:
+            tid = f"gemini:{model}"
+            targets.append(
+                {
+                    "id": tid,
+                    "label": f"[Gemini 默认] {model}",
+                    "provider_name": "Gemini",
+                    "protocol": "gemini",
+                    "model": model,
+                    "configured": True,
+                }
+            )
+
+    return targets
 
 
 def _call_gemini(prompt_text: str, merged_text: str, model: str, api_key: str) -> str:
     if not api_key:
-        raise ValueError("未配置 GEMINI_API_KEY")
+        raise ValueError("未配置 Gemini API Key")
     client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(timeout=240_000),
@@ -125,7 +91,7 @@ def _call_openai_compat(
 ) -> str:
     if not api_key:
         raise ValueError(f"未配置 {model} 对应的 API Key")
-    endpoint = base_url.rstrip("/") + "/chat/completions"
+    endpoint = (base_url or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -137,7 +103,7 @@ def _call_openai_compat(
             {"role": "system", "content": prompt_text},
             {
                 "role": "user",
-                "content": f"请严格按照上述要求，根据以下三源原始材料输出完整的 Notion 德语 B1 精讲复习笔记：\n\n{merged_text}",
+                "content": f"请严格按照上述要求，根据以下三源原始材料输出完整的结构化 Notion 复习笔记：\n\n{merged_text}",
             },
         ],
     }
@@ -155,12 +121,51 @@ def _call_openai_compat(
     return content
 
 
+def _call_anthropic_claude(
+    prompt_text: str,
+    merged_text: str,
+    model: str,
+    api_key: str,
+    base_url: str,
+) -> str:
+    if not api_key:
+        raise ValueError(f"未配置 Claude ({model}) API Key")
+    endpoint = (base_url or "https://api.anthropic.com/v1").rstrip("/") + "/messages"
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "max_tokens": 8192,
+        "temperature": 0.25,
+        "system": prompt_text,
+        "messages": [
+            {
+                "role": "user",
+                "content": f"请严格按照系统要求，根据以下三源原始材料输出完整的结构化 Notion 复习笔记：\n\n{merged_text}",
+            }
+        ],
+    }
+    with httpx.Client(timeout=httpx.Timeout(240.0)) as client:
+        resp = client.post(endpoint, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Claude HTTP {resp.status_code}: {resp.text[:500]}")
+        data = resp.json()
+    blocks = data.get("content") or []
+    text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+    if not text:
+        raise RuntimeError(f"Claude ({model}) 返回空内容")
+    return text
+
+
 def synthesize_note_single(
     target_id: str,
     out_dir: Path,
     settings: Settings,
 ) -> Dict[str, Any]:
-    """Generate a Notion-ready study note using a single cloud LLM target."""
+    """Generate a Notion-ready study note using any configured provider (OpenAI / Claude / Gemini)."""
     prompt_path = out_dir / "03_chatgpt_prompt.md"
     merged_path = out_dir / "04_merged_pack.md"
     if not merged_path.exists():
@@ -169,51 +174,48 @@ def synthesize_note_single(
     prompt_text = (
         prompt_path.read_text(encoding="utf-8")
         if prompt_path.exists()
-        else "请将以下德语 B1 课堂材料整理为结构化 Notion 复习笔记。"
+        else "请将以下课堂材料整理为结构化 Notion 复习笔记。"
     )
     merged_text = merged_path.read_text(encoding="utf-8")
 
-    provider, _, model = target_id.partition(":")
-    if not model:
+    provider_label = "Cloud LLM"
+    model = ""
+
+    if target_id.startswith("prov:"):
+        # Format: prov:<provider_id>:<model_name>
+        rest = target_id[len("prov:") :]
+        pid, _, model = rest.partition(":")
+        prov = get_provider_by_id(pid, settings)
+        if not prov:
+            raise ValueError(f"未找到服务商配置: {pid}")
+        provider_label = prov.get("name") or pid
+        proto = prov.get("protocol", "openai")
+        api_key = prov.get("api_key", "")
+        base_url = prov.get("base_url", "")
+
+        if proto == "gemini":
+            note_md = _call_gemini(prompt_text, merged_text, model, api_key)
+        elif proto == "anthropic":
+            note_md = _call_anthropic_claude(prompt_text, merged_text, model, api_key, base_url)
+        elif proto == "openai":
+            note_md = _call_openai_compat(prompt_text, merged_text, model, api_key, base_url)
+        else:
+            raise ValueError(f"不支持的协议: {proto}")
+    elif target_id.startswith("gemini:"):
+        model = target_id[len("gemini:") :]
+        provider_label = "Gemini"
+        note_md = _call_gemini(prompt_text, merged_text, model, settings.gemini_api_key)
+    else:
         raise ValueError(f"无效的模型标识: {target_id}")
 
-    if provider == "gemini":
-        note_md = _call_gemini(prompt_text, merged_text, model, settings.gemini_api_key)
-    elif provider == "deepseek":
-        note_md = _call_openai_compat(
-            prompt_text,
-            merged_text,
-            model,
-            settings.deepseek_api_key,
-            "https://api.deepseek.com/v1",
-        )
-    elif provider == "openai":
-        note_md = _call_openai_compat(
-            prompt_text,
-            merged_text,
-            model,
-            settings.openai_api_key,
-            settings.openai_base_url or "https://api.openai.com/v1",
-        )
-    elif provider == "custom":
-        note_md = _call_openai_compat(
-            prompt_text,
-            merged_text,
-            settings.custom_llm_model or model,
-            settings.custom_llm_api_key,
-            settings.custom_llm_base_url,
-        )
-    else:
-        raise ValueError(f"不支持的模型提供商: {provider}")
-
-    safe_tag = sanitize_filename(f"{provider}_{model}").replace(" ", "_")
+    safe_tag = sanitize_filename(f"{provider_label}_{model}").replace(" ", "_")
     note_path = out_dir / f"05_notion_note_{safe_tag}.md"
     note_path.write_text(note_md + "\n", encoding="utf-8")
 
     return {
         "ok": True,
         "target_id": target_id,
-        "provider": provider,
+        "provider": provider_label,
         "model": model,
         "path": str(note_path),
         "name": note_path.name,
@@ -227,7 +229,6 @@ def synthesize_notes_multi(
     out_dir: Path,
     settings: Settings,
 ) -> List[Dict[str, Any]]:
-    """Run 1 or multiple cloud LLMs in parallel for single generation or side-by-side comparison."""
     if not target_ids:
         raise ValueError("请至少选择一个生成笔记的模型")
 
@@ -242,15 +243,8 @@ def synthesize_notes_multi(
             try:
                 results.append(fut.result())
             except Exception as exc:
-                results.append(
-                    {
-                        "ok": False,
-                        "target_id": tid,
-                        "error": str(exc),
-                    }
-                )
+                results.append({"ok": False, "target_id": tid, "error": str(exc)})
 
-    # Preserve requested order
     order_idx = {tid: i for i, tid in enumerate(target_ids)}
     results.sort(key=lambda r: order_idx.get(r["target_id"], 99))
     return results

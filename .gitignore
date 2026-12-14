@@ -6,4 +6,7 @@ work/
 output/
 inbox/
 *.app/
+*.dmg
+bin/
+dist/
 .DS_Store

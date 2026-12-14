@@ -39,6 +39,7 @@ def _parse_csv(value: str | None, default: List[str]) -> List[str]:
 @dataclass
 class Settings:
     ear_provider: str = "assemblyai"
+    eye_provider: str = "gemini_pool"
     assemblyai_api_key: str = ""
     assemblyai_speech_models: List[str] = field(
         default_factory=lambda: ["assemblyai-stt-3-7", "universal-2"]
@@ -121,7 +122,8 @@ class Settings:
         output_dir = Path(output_env).expanduser() if output_env else default_output
 
         return cls(
-            ear_provider=os.getenv("EAR_PROVIDER", "assemblyai").strip().lower(),
+            ear_provider=os.getenv("EAR_PROVIDER", "assemblyai").strip(),
+            eye_provider=os.getenv("EYE_PROVIDER", "gemini_pool").strip(),
             assemblyai_api_key=os.getenv("ASSEMBLYAI_API_KEY", "").strip(),
             assemblyai_speech_models=_parse_csv(
                 os.getenv("ASSEMBLYAI_SPEECH_MODELS"),
@@ -163,16 +165,17 @@ class Settings:
     def validate_api_keys(self) -> List[str]:
         """Return a list of missing required API key names."""
         missing: List[str] = []
-        if self.ear_provider == "assemblyai":
+        ep = self.ear_provider.lower()
+        if ep == "assemblyai":
             if not self.assemblyai_api_key:
                 missing.append("ASSEMBLYAI_API_KEY")
-        elif self.ear_provider == "deepgram":
+        elif ep == "deepgram":
             if not self.deepgram_api_key:
                 missing.append("DEEPGRAM_API_KEY")
-        else:
+        elif not self.ear_provider.startswith("prov:"):
             missing.append(f"EAR_PROVIDER (unsupported: {self.ear_provider})")
 
-        if not self.gemini_api_key:
+        if self.eye_provider == "gemini_pool" and not self.gemini_api_key:
             missing.append("GEMINI_API_KEY")
         return missing
 
@@ -194,6 +197,7 @@ def save_user_env(updates: Dict[str, str], env_path: Path | None = None) -> Path
 
     ordered_keys = [
         "EAR_PROVIDER",
+        "EYE_PROVIDER",
         "ASSEMBLYAI_API_KEY",
         "ASSEMBLYAI_SPEECH_MODELS",
         "DEEPGRAM_API_KEY",

@@ -185,6 +185,119 @@ def _analyze_single_chunk(
             )
 
 
+def _analyze_chunk_via_custom_vision(
+    chunk: VideoChunk,
+    provider: Dict[str, Any],
+    model: str,
+) -> Tuple[str, str]:
+    """Analyze muted video chunk using any OpenAI-compat or Anthropic Claude Vision API via keyframes."""
+    import base64
+    import subprocess
+    import httpx
+
+    frames_dir = chunk.path.parent / f"_frames_part{chunk.index:02d}"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for old in frames_dir.glob("*.jpg"):
+        old.unlink()
+
+    # Extract up to ~1 frame per 18s (or scene change) as lightweight JPEGs
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(chunk.path),
+            "-vf", "fps=1/18,scale='min(1024,iw)':-2",
+            "-q:v", "6",
+            str(frames_dir / "frame_%04d.jpg"),
+        ],
+        check=True,
+    )
+    frame_files = sorted(frames_dir.glob("*.jpg"))
+    if not frame_files:
+        return "[00:00] （本分片未提取到有效画面帧）", f"{provider.get('name')}:{model}"
+
+    proto = provider.get("protocol", "openai")
+    api_key = provider.get("api_key", "")
+    base_url = (provider.get("base_url") or "").rstrip("/")
+    batch_size = 8
+    out_parts: List[str] = []
+
+    with httpx.Client(timeout=httpx.Timeout(180.0)) as client:
+        for start_i in range(0, len(frame_files), batch_size):
+            batch = frame_files[start_i : start_i + batch_size]
+            frame_labels = []
+            b64_images = []
+            for idx_in_all, fp in enumerate(batch, start=start_i):
+                local_sec = idx_in_all * 18
+                frame_labels.append(format_timestamp(local_sec))
+                b64_images.append(base64.b64encode(fp.read_bytes()).decode("ascii"))
+
+            prompt = (
+                f"{EYE_USER_PROMPT}\n\n"
+                f"以下共 {len(batch)} 张按时间顺序截取的课堂画面，对应时间戳依次为：{', '.join(frame_labels)}。"
+                f"请严格使用对应时间戳作为每条记录开头。"
+            )
+
+            if proto == "anthropic":
+                endpoint = (base_url or "https://api.anthropic.com/v1") + "/messages"
+                content_blocks: List[Dict[str, Any]] = []
+                for lbl, b64 in zip(frame_labels, b64_images):
+                    content_blocks.append({"type": "text", "text": f"画面时间戳 {lbl}:"})
+                    content_blocks.append(
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/jpeg", "data": b64},
+                        }
+                    )
+                content_blocks.append({"type": "text", "text": prompt})
+                resp = client.post(
+                    endpoint,
+                    headers={
+                        "x-api-key": api_key,
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json",
+                    },
+                    json={
+                        "model": model,
+                        "max_tokens": 4096,
+                        "temperature": 0.1,
+                        "system": EYE_SYSTEM_PROMPT,
+                        "messages": [{"role": "user", "content": content_blocks}],
+                    },
+                )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Claude 视觉识别失败 (HTTP {resp.status_code}): {resp.text[:400]}")
+                blocks = resp.json().get("content") or []
+                txt = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+            else:
+                endpoint = (base_url or "https://api.openai.com/v1") + "/chat/completions"
+                content_blocks = [{"type": "text", "text": prompt}]
+                for lbl, b64 in zip(frame_labels, b64_images):
+                    content_blocks.append({"type": "text", "text": f"画面时间戳 {lbl}:"})
+                    content_blocks.append(
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                    )
+                resp = client.post(
+                    endpoint,
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": model,
+                        "temperature": 0.1,
+                        "messages": [
+                            {"role": "system", "content": EYE_SYSTEM_PROMPT},
+                            {"role": "user", "content": content_blocks},
+                        ],
+                    },
+                )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"OpenAI 兼容视觉识别失败 (HTTP {resp.status_code}): {resp.text[:400]}")
+                txt = (resp.json().get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+
+            if txt:
+                out_parts.append(txt)
+
+    return "\n\n".join(out_parts).strip(), f"{provider.get('name')}:{model}"
+
+
 def analyze_eye(
     chunks: List[VideoChunk],
     total_duration: float,
@@ -207,18 +320,36 @@ def analyze_eye(
             "char_count": len(text),
         }
 
-    if not settings.gemini_api_key:
-        raise ValueError("缺少 GEMINI_API_KEY，请在 .env 中填写。")
+    eye_spec = settings.eye_provider
+    custom_prov = None
+    custom_model = ""
+    client = None
 
-    client = genai.Client(
-        api_key=settings.gemini_api_key,
-        http_options=types.HttpOptions(timeout=300_000),
-    )
+    if eye_spec.startswith("prov:"):
+        from providers import get_provider_by_id
+
+        rest = eye_spec[len("prov:") :]
+        pid, _, custom_model = rest.partition(":")
+        custom_prov = get_provider_by_id(pid, settings)
+        if not custom_prov:
+            raise ValueError(f"未找到自定义眼睛服务商: {pid}")
+        if custom_prov.get("protocol") == "gemini":
+            client = genai.Client(
+                api_key=custom_prov.get("api_key", ""),
+                http_options=types.HttpOptions(timeout=300_000),
+            )
+    else:
+        if not settings.gemini_api_key:
+            raise ValueError("缺少 GEMINI_API_KEY，请在设置中填写。")
+        client = genai.Client(
+            api_key=settings.gemini_api_key,
+            http_options=types.HttpOptions(timeout=300_000),
+        )
+
     force_hours = total_duration >= 3600
-
     merged_sections: List[str] = []
     models_used: List[str] = []
-    active_models = list(settings.gemini_eye_models)
+    active_models = [custom_model] if (custom_prov and custom_prov.get("protocol") == "gemini") else list(settings.gemini_eye_models)
 
     for chunk in chunks:
         part_cache = cache_dir / f"eye_part{chunk.index:02d}.md"
@@ -234,6 +365,14 @@ def analyze_eye(
                 if part_meta_cache.exists()
                 else "cached"
             )
+        elif custom_prov is not None and custom_prov.get("protocol") in ("openai", "anthropic"):
+            raw_part_text, used_model = _analyze_chunk_via_custom_vision(
+                chunk=chunk,
+                provider=custom_prov,
+                model=custom_model,
+            )
+            part_cache.write_text(raw_part_text + "\n", encoding="utf-8")
+            part_meta_cache.write_text(used_model, encoding="utf-8")
         else:
             raw_part_text, used_model, active_models = _analyze_single_chunk(
                 client=client,
