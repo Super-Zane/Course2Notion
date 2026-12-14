@@ -228,7 +228,11 @@ class Course2NotionAPI:
             return {"ok": False, "error": str(exc), "files": self.staged_files}
 
     def enqueue_staged(
-        self, force: bool = False, keep_tmp: bool = False, skill_id: str = ""
+        self,
+        force: bool = False,
+        keep_tmp: bool = False,
+        skill_id: str = "",
+        diarization_mode: str = "",
     ) -> Dict[str, Any]:
         """Convert staged files into 1 or more batch queue tasks (1 task per video/audio)."""
         videos = [f["path"] for f in self.staged_files if f["kind"] == "video"]
@@ -254,6 +258,7 @@ class Course2NotionAPI:
                     "force": bool(force),
                     "keep_tmp": bool(keep_tmp),
                     "skill_id": skill_id or self.settings.default_skill_id,
+                    "diarization_mode": diarization_mode or self.settings.diarization_mode,
                     "status": "pending",
                     "progress": 0,
                     "output_dir": "",
@@ -276,6 +281,7 @@ class Course2NotionAPI:
                         "force": bool(force),
                         "keep_tmp": bool(keep_tmp),
                         "skill_id": skill_id or self.settings.default_skill_id,
+                    "diarization_mode": diarization_mode or self.settings.diarization_mode,
                         "status": "pending",
                         "progress": 0,
                         "output_dir": "",
@@ -303,7 +309,11 @@ class Course2NotionAPI:
         return self.get_queue()
 
     def start_job(
-        self, force: bool = False, keep_tmp: bool = False, skill_id: str = ""
+        self,
+        force: bool = False,
+        keep_tmp: bool = False,
+        skill_id: str = "",
+        diarization_mode: str = "",
     ) -> Dict[str, Any]:
         """Enqueue staged files (if any) and start processing the batch queue."""
         self.settings = Settings.load()
@@ -315,7 +325,12 @@ class Course2NotionAPI:
             }
 
         if self.staged_files:
-            enq = self.enqueue_staged(force=force, keep_tmp=keep_tmp, skill_id=skill_id)
+            enq = self.enqueue_staged(
+                force=force,
+                keep_tmp=keep_tmp,
+                skill_id=skill_id,
+                diarization_mode=diarization_mode,
+            )
             if not enq.get("ok"):
                 return enq
 
@@ -362,6 +377,8 @@ class Course2NotionAPI:
 
         try:
             self.settings = Settings.load()
+            if task.get("diarization_mode"):
+                self.settings.diarization_mode = str(task["diarization_mode"])
             media_kind = task["media_kind"]
             primary_media = Path(task["media_path"]) if task["media_path"] else None
             docs = [Path(d) for d in task["doc_paths"]]
@@ -815,6 +832,7 @@ class Course2NotionAPI:
             "gemini_api_key": self.settings.gemini_api_key,
             "gemini_eye_models": ",".join(self.settings.gemini_eye_models),
             "speaker_diarization": self.settings.speaker_diarization,
+            "diarization_mode": self.settings.diarization_mode,
             "scene_detect": self.settings.scene_detect,
             "scene_threshold": str(self.settings.scene_threshold),
             "eye_fps": str(self.settings.eye_fps),
@@ -845,6 +863,7 @@ class Course2NotionAPI:
                 "GEMINI_API_KEY": str(form.get("gemini_api_key", "")).strip(),
                 "GEMINI_EYE_MODELS": str(form.get("gemini_eye_models", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen")).strip(),
                 "SPEAKER_DIARIZATION": "true" if form.get("speaker_diarization", True) else "false",
+                "DIARIZATION_MODE": str(form.get("diarization_mode", "course")).strip().lower() or "course",
                 "SCENE_DETECT": "true" if form.get("scene_detect", True) else "false",
                 "SCENE_THRESHOLD": str(form.get("scene_threshold", "0.025")).strip(),
                 "EYE_FPS": str(form.get("eye_fps", "0.25")).strip(),
@@ -1115,7 +1134,13 @@ HTML_UI = r"""<!DOCTYPE html>
         <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
           <button class="btn btn-secondary" onclick="pickFiles()">＋ 添加文件</button>
           <button class="btn btn-secondary" onclick="loadICloud()">☁️ 加载 iCloud 课程</button>
-          <select id="workSkillSelect" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text); max-width:290px;" title="选择本次输出提示词所用的笔记 Skill"></select>
+          <select id="workSkillSelect" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text); max-width:260px;" title="选择本次输出提示词所用的笔记 Skill"></select>
+          <select id="workSceneMode" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text);" title="选择说话人角色场景模式">
+            <option value="course">🎓 课堂模式（老师 / 我）</option>
+            <option value="meeting">💼 会议模式（主讲 / 参会者）</option>
+            <option value="interview">🎙️ 访谈模式（嘉宾 / 主持人）</option>
+            <option value="generic">🗣️ 通用模式（说话人 A / B）</option>
+          </select>
         </div>
         <button class="btn btn-ghost hidden" id="btnClear" onclick="clearFiles()">清空待选</button>
       </div>
@@ -1352,9 +1377,18 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
         <div class="form-field">
           <label style="display:flex; align-items:center; gap:6px; cursor:pointer; margin-top:4px;">
-            <input type="checkbox" id="setDiarize" /> 🎙️ 开启说话人区分（自动标注【老师】与【我 / 学生】）
+            <input type="checkbox" id="setDiarize" /> 🎙️ 开启说话人区分（自动按场景标注发言者）
           </label>
-          <span class="form-hint">AssemblyAI / Deepgram 自动按声纹区分发言者，方便 AI 抓老师重点与记录我的口语错句</span>
+          <span class="form-hint">AssemblyAI / Deepgram 自动按声纹区分不同发言人</span>
+        </div>
+        <div class="form-field">
+          <label>默认说话人场景模式</label>
+          <select id="setDiarizeMode">
+            <option value="course">🎓 课堂模式（【老师】 / 【我 / 学生】）</option>
+            <option value="meeting">💼 会议模式（【主讲 / 主持人】 / 【参会者】）</option>
+            <option value="interview">🎙️ 访谈模式（【受访者 / 嘉宾】 / 【主持人】）</option>
+            <option value="generic">🗣️ 通用模式（【说话人 A】 / 【说话人 B】）</option>
+          </select>
         </div>
 
         <div class="form-section-title">4. 可选：Notion API 一键同步 & 输出目录</div>
@@ -1615,7 +1649,8 @@ HTML_UI = r"""<!DOCTYPE html>
     const res = await window.pywebview.api.enqueue_staged(
       document.getElementById('chkForce').checked,
       document.getElementById('chkKeepTmp').checked,
-      document.getElementById('workSkillSelect').value || ''
+      document.getElementById('workSkillSelect').value || '',
+      document.getElementById('workSceneMode').value || 'course'
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged([]);
@@ -1630,7 +1665,8 @@ HTML_UI = r"""<!DOCTYPE html>
     const res = await window.pywebview.api.start_job(
       document.getElementById('chkForce').checked,
       document.getElementById('chkKeepTmp').checked,
-      document.getElementById('workSkillSelect').value || ''
+      document.getElementById('workSkillSelect').value || '',
+      document.getElementById('workSceneMode').value || 'course'
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged(await window.pywebview.api.get_staged_files());
@@ -1955,6 +1991,7 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('setGeminiKey').value = s.gemini_api_key || '';
     document.getElementById('setGeminiModels').value = s.gemini_eye_models || '';
     document.getElementById('setDiarize').checked = (s.speaker_diarization !== false);
+    document.getElementById('setDiarizeMode').value = s.diarization_mode || 'course';
     document.getElementById('setSceneDetect').checked = !!s.scene_detect;
     document.getElementById('setSceneTh').value = s.scene_threshold || '0.025';
     document.getElementById('setEyeFps').value = s.eye_fps || '0.25';
@@ -1984,6 +2021,7 @@ HTML_UI = r"""<!DOCTYPE html>
       gemini_api_key: document.getElementById('setGeminiKey').value,
       gemini_eye_models: document.getElementById('setGeminiModels').value,
       speaker_diarization: document.getElementById('setDiarize').checked,
+      diarization_mode: document.getElementById('setDiarizeMode').value,
       scene_detect: document.getElementById('setSceneDetect').checked,
       scene_threshold: document.getElementById('setSceneTh').value,
       eye_fps: document.getElementById('setEyeFps').value,
@@ -2005,6 +2043,9 @@ HTML_UI = r"""<!DOCTYPE html>
     renderStaged(await window.pywebview.api.get_staged_files());
     renderQueue(await window.pywebview.api.get_queue());
     const s = await window.pywebview.api.get_settings();
+    if (s.diarization_mode) {
+      document.getElementById('workSceneMode').value = s.diarization_mode;
+    }
     if (s.missing_keys && s.missing_keys.length) {
       showToast('👋 欢迎使用！请先点右上角「⚙️ 设置」填写免费 API Key');
     }

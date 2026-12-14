@@ -15,21 +15,25 @@ ASSEMBLYAI_BASE = "https://api.assemblyai.com/v2"
 DEEPGRAM_URL = "https://api.deepgram.com/v1/listen"
 
 
-def _infer_speaker_roles(utterances: List[Tuple[str, float, str]]) -> Tuple[Dict[str, str], str]:
+def _infer_speaker_roles(
+    utterances: List[Tuple[str, float, str]],
+    mode: str = "course",
+) -> Tuple[Dict[str, str], str]:
     """
-    Infer which speaker ID is the Teacher vs Student (Me) in a 1-on-1 / classroom recording.
-    Heuristics:
-      1. In a 2-speaker class, the speaker who addresses the other as '老师' more often is likely Student;
-         otherwise the speaker with the most spoken characters is Teacher.
-      2. For >2 speakers, top speaker = 老师, second = 我/学生, others = 说话人 X.
-    Returns (speaker_id -> display_tag, summary_note).
+    Assign human-friendly speaker tags based on scenario mode:
+      - 'course'    : 【老师 (A)】 / 【我 / 学生 (B)】 / 【说话人 C】
+      - 'meeting'   : 【主讲 / 主持人 (A)】 / 【参会者 B】 / 【参会者 C】
+      - 'interview' : 【受访者 / 嘉宾 (A)】 / 【主持人 / 提问者 (B)】 / 【嘉宾 C】
+      - 'generic'   : 【说话人 A】 / 【说话人 B】 / 【说话人 C】 (neutral, zero role assumption)
     """
     char_counts: Dict[str, int] = {}
     calls_teacher: Dict[str, int] = {}
+    question_counts: Dict[str, int] = {}
     for spk, _, text in utterances:
         char_counts[spk] = char_counts.get(spk, 0) + len(text)
         if "老师" in text:
             calls_teacher[spk] = calls_teacher.get(spk, 0) + text.count("老师")
+        question_counts[spk] = question_counts.get(spk, 0) + text.count("?") + text.count("？")
 
     if not char_counts:
         return {}, ""
@@ -37,23 +41,44 @@ def _infer_speaker_roles(utterances: List[Tuple[str, float, str]]) -> Tuple[Dict
     ranked = sorted(char_counts.keys(), key=lambda s: char_counts[s], reverse=True)
     total_chars = max(1, sum(char_counts.values()))
     role_map: Dict[str, str] = {}
+    mode = (mode or "course").strip().lower()
 
-    if len(ranked) == 1:
-        s0 = ranked[0]
-        role_map[s0] = f"【老师 / 说话人 {s0}】"
-    else:
-        # Decide teacher vs student between top 2 speakers
-        s_top, s_sec = ranked[0], ranked[1]
-        # If top speaker repeatedly says '老师' while second rarely does, flip
-        if calls_teacher.get(s_top, 0) >= 3 and calls_teacher.get(s_top, 0) > calls_teacher.get(s_sec, 0) * 2:
-            teacher_id, student_id = s_sec, s_top
+    if mode == "generic":
+        for s in ranked:
+            role_map[s] = f"【说话人 {s}】"
+    elif mode == "meeting":
+        role_map[ranked[0]] = f"【主讲 / 主持人 ({ranked[0]})】"
+        for s in ranked[1:]:
+            role_map[s] = f"【参会者 {s}】"
+    elif mode == "interview":
+        if len(ranked) == 1:
+            role_map[ranked[0]] = f"【主讲人 ({ranked[0]})】"
         else:
-            teacher_id, student_id = s_top, s_sec
+            s_top, s_sec = ranked[0], ranked[1]
+            # Guest typically speaks more; interviewer asks more questions
+            if question_counts.get(s_top, 0) > question_counts.get(s_sec, 0) * 2 and char_counts[s_top] < char_counts[s_sec] * 1.4:
+                host_id, guest_id = s_top, s_sec
+            else:
+                guest_id, host_id = s_top, s_sec
+            role_map[guest_id] = f"【受访者 / 嘉宾 ({guest_id})】"
+            role_map[host_id] = f"【主持人 / 提问者 ({host_id})】"
+            for s in ranked[2:]:
+                role_map[s] = f"【嘉宾 {s}】"
+    else:  # course (default)
+        if len(ranked) == 1:
+            s0 = ranked[0]
+            role_map[s0] = f"【老师 / 主讲 ({s0})】"
+        else:
+            s_top, s_sec = ranked[0], ranked[1]
+            if calls_teacher.get(s_top, 0) >= 3 and calls_teacher.get(s_top, 0) > calls_teacher.get(s_sec, 0) * 2:
+                teacher_id, student_id = s_sec, s_top
+            else:
+                teacher_id, student_id = s_top, s_sec
 
-        role_map[teacher_id] = f"【老师 ({teacher_id})】"
-        role_map[student_id] = f"【我 / 学生 ({student_id})】"
-        for other in ranked[2:]:
-            role_map[other] = f"【说话人 {other}】"
+            role_map[teacher_id] = f"【老师 ({teacher_id})】"
+            role_map[student_id] = f"【我 / 学生 ({student_id})】"
+            for other in ranked[2:]:
+                role_map[other] = f"【说话人 {other}】"
 
     summary_parts = [
         f"{role_map[s]} 占比 {char_counts[s] * 100.0 / total_chars:.1f}% ({char_counts[s]:,} 字)"
@@ -195,7 +220,7 @@ def _transcribe_assemblyai(
                 spk = str(utt.get("speaker") or "A")
                 start_sec = float(utt.get("start", 0)) / 1000.0
                 parsed_utts.append((spk, start_sec, text))
-            role_map, speaker_summary = _infer_speaker_roles(parsed_utts)
+            role_map, speaker_summary = _infer_speaker_roles(parsed_utts, mode=settings.diarization_mode)
             for spk, start_sec, text in parsed_utts:
                 ts = format_timestamp(start_sec, force_hours=force_hours)
                 tag = role_map.get(spk, f"【说话人 {spk}】")
@@ -250,7 +275,7 @@ def _transcribe_assemblyai(
         f"> 句段总数：{len(lines)}",
     ]
     if speaker_summary:
-        header.append(f"> 说话人自动角色识别（供 AI 区分老师讲解 vs 学生提问/口语练习）：{speaker_summary}")
+        header.append(f"> 说话人自动区分（模式：`{settings.diarization_mode}`）：{speaker_summary}")
     header.extend(["", "---", ""])
     md = "\n".join(header + lines).strip() + "\n"
     meta = {
@@ -313,7 +338,7 @@ def _transcribe_deepgram(
             spk = str(utt.get("speaker", 0))
             start_sec = float(utt.get("start", 0.0))
             parsed_utts.append((spk, start_sec, text))
-        role_map, speaker_summary = _infer_speaker_roles(parsed_utts)
+        role_map, speaker_summary = _infer_speaker_roles(parsed_utts, mode=settings.diarization_mode)
         for spk, start_sec, text in parsed_utts:
             ts = format_timestamp(start_sec, force_hours=force_hours)
             tag = role_map.get(spk, f"【说话人 {spk}】")
@@ -343,7 +368,7 @@ def _transcribe_deepgram(
         f"> 句段总数：{len(lines)}",
     ]
     if speaker_summary:
-        header.append(f"> 说话人自动角色识别（供 AI 区分老师讲解 vs 学生提问/口语练习）：{speaker_summary}")
+        header.append(f"> 说话人自动区分（模式：`{settings.diarization_mode}`）：{speaker_summary}")
     header.extend(["", "---", ""])
     md = "\n".join(header + lines).strip() + "\n"
     meta = {
