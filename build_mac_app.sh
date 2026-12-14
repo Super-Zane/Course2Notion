@@ -1,11 +1,10 @@
 #!/usr/bin/env zsh
-# Builds a 100% self-contained, relocatable macOS GUI App: 德语B1课程转录.app
+# Builds a 100% self-contained, relocatable macOS GUI App: Course2Notion.app
 # Bundles Python source + prompts + .venv inside Contents/Resources/app/
-# No external project files required once built!
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_NAME="德语B1课程转录.app"
+APP_NAME="Course2Notion.app"
 OUT_DIR="${1:-$PROJECT_DIR}"
 APP_PATH="$OUT_DIR/$APP_NAME"
 ICON_ICNS="$PROJECT_DIR/assets/AppIcon.icns"
@@ -17,7 +16,7 @@ mkdir -p "$APP_PATH/Contents/MacOS"
 mkdir -p "$APP_PATH/Contents/Resources/app"
 
 # 1. Copy clean application source into bundle
-for pyfile in main.py gui_app.py config.py utils.py icloud_locator.py doc_parser.py media_processor.py ear_transcriber.py eye_analyzer.py exporter.py; do
+for pyfile in main.py gui_app.py config.py utils.py icloud_locator.py doc_parser.py media_processor.py ear_transcriber.py eye_analyzer.py exporter.py note_synthesizer.py notion_sync.py; do
   if [[ -f "$PROJECT_DIR/$pyfile" ]]; then
     cp "$PROJECT_DIR/$pyfile" "$APP_PATH/Contents/Resources/app/"
   fi
@@ -25,14 +24,13 @@ done
 cp -R "$PROJECT_DIR/prompts" "$APP_PATH/Contents/Resources/app/"
 cp "$PROJECT_DIR/requirements.txt" "$APP_PATH/Contents/Resources/app/"
 
-# 2. Bundle virtual environment inside the .app (so it runs standalone without project folder)
+# 2. Bundle virtual environment inside the .app
 if [[ -d "$PROJECT_DIR/.venv" ]]; then
-  echo "📦 正在将 Python 虚拟环境打包进 App 内部..."
+  echo "📦 正在将 Python 虚拟环境打包进 Course2Notion.app 内部..."
   cp -R "$PROJECT_DIR/.venv" "$APP_PATH/Contents/Resources/app/.venv"
-  # Remove __pycache__ to keep bundle lean
   find "$APP_PATH/Contents/Resources/app/.venv" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 else
-  echo "❌ 未找到 .venv，请先运行 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"
+  echo "❌ 未找到 .venv，请先创建并安装 requirements.txt"
   exit 1
 fi
 
@@ -61,7 +59,6 @@ int main(int argc, char *argv[]) {
         real_exe[sizeof(real_exe) - 1] = '\0';
     }
 
-    // real_exe = .../App.app/Contents/MacOS/course2notion-b1
     char *macos_dir = dirname(real_exe);
     char contents_dir[PATH_MAX];
     snprintf(contents_dir, sizeof(contents_dir), "%s/..", macos_dir);
@@ -95,7 +92,7 @@ int main(int argc, char *argv[]) {
 }
 EOF
 
-clang -O2 -o "$APP_PATH/Contents/MacOS/course2notion-b1" "$LAUNCHER_C"
+clang -O2 -o "$APP_PATH/Contents/MacOS/Course2Notion" "$LAUNCHER_C"
 rm -rf "$BUILD_TMP"
 
 # 4. Embed custom Retina AppIcon.icns
@@ -112,21 +109,21 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>德语B1课程转录</string>
+  <string>Course2Notion</string>
   <key>CFBundleExecutable</key>
-  <string>course2notion-b1</string>
+  <string>Course2Notion</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>local.course2notion.b1.app</string>
+  <string>local.course2notion.app</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>德语B1课程转录</string>
+  <string>Course2Notion</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.1.0</string>
+  <string>3.0.0</string>
   <key>CFBundleVersion</key>
   <string>3</string>
   <key>LSMinimumSystemVersion</key>
@@ -159,4 +156,4 @@ PLIST
 codesign --force --sign - "$APP_PATH"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_PATH"
 touch "$APP_PATH"
-echo "✅ 已打包独立可移植 macOS App: $APP_PATH"
+echo "✅ 已打包独立版 Course2Notion.app: $APP_PATH"

@@ -91,13 +91,28 @@ def _extract_eye_chunk(
     chunk: VideoChunk,
     eye_fps: float,
     force: bool = False,
+    scene_detect: bool = True,
+    scene_threshold: float = 0.025,
+    scene_heartbeat_seconds: int = 15,
 ) -> VideoChunk:
     if chunk.path.exists() and chunk.path.stat().st_size > 1024 and not force:
         console.print(f"[dim]♻️ 复用已切片静音视频: {chunk.path.name}[/dim]")
         return chunk
 
     tmp_out = chunk.path.with_suffix(".tmp.mp4")
-    vf_filter = f"fps={eye_fps},scale='min(1280,iw)':-2"
+    if scene_detect:
+        # Smart Scene Change Detection + periodic heartbeat with VFR to preserve exact real timestamps!
+        vf_filter = (
+            f"select='eq(n,0)+gt(scene,{scene_threshold})+gte(t-prev_selected_t,{scene_heartbeat_seconds})',"
+            f"scale='min(1280,iw)':-2"
+        )
+        fps_args = ["-fps_mode", "vfr"]
+        mode_desc = f"智能场景抽帧(th={scene_threshold}, hb={scene_heartbeat_seconds}s)"
+    else:
+        vf_filter = f"fps={eye_fps},scale='min(1280,iw)':-2"
+        fps_args = []
+        mode_desc = f"固定抽帧({eye_fps}fps)"
+
     cmd = [
         "ffmpeg",
         "-y",
@@ -112,6 +127,7 @@ def _extract_eye_chunk(
         "-an",  # Strictly strip all audio tracks for Dedicated Eye
         "-vf",
         vf_filter,
+        *fps_args,
         "-c:v",
         "libx264",
         "-crf",
@@ -125,7 +141,7 @@ def _extract_eye_chunk(
         str(tmp_out),
     ]
     console.print(
-        f"[cyan]👁️ 正在生成静音眼睛分片 {chunk.index:02d}:[/cyan] "
+        f"[cyan]👁️ 正在生成静音眼睛分片 {chunk.index:02d} [{mode_desc}]:[/cyan] "
         f"{chunk.path.name} (offset={format_duration_human(chunk.offset_seconds)}, "
         f"len={format_duration_human(chunk.duration_seconds)})"
     )
@@ -186,7 +202,16 @@ def process_media(
         futures = [pool.submit(_extract_audio, video_path, audio_path, force)]
         for ch in chunks:
             futures.append(
-                pool.submit(_extract_eye_chunk, video_path, ch, settings.eye_fps, force)
+                pool.submit(
+                    _extract_eye_chunk,
+                    video_path,
+                    ch,
+                    settings.eye_fps,
+                    force,
+                    settings.scene_detect,
+                    settings.scene_threshold,
+                    settings.scene_heartbeat_seconds,
+                )
             )
         for fut in as_completed(futures):
             fut.result()

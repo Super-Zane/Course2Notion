@@ -55,8 +55,24 @@ class Settings:
     )
 
     eye_fps: float = 0.25
+    scene_detect: bool = True
+    scene_threshold: float = 0.025
+    scene_heartbeat_seconds: int = 15
     chunk_minutes: int = 30
     max_merged_chars: int = 24000
+
+    # Multi-provider LLM note synthesis (optional)
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-4.1"
+    deepseek_api_key: str = ""
+    custom_llm_base_url: str = ""
+    custom_llm_api_key: str = ""
+    custom_llm_model: str = ""
+
+    # Notion API sync (optional)
+    notion_api_key: str = ""
+    notion_parent_page_id: str = ""
 
     icloud_root: Path = field(
         default_factory=lambda: Path.home()
@@ -122,8 +138,20 @@ class Settings:
                 ],
             ),
             eye_fps=float(os.getenv("EYE_FPS", "0.25")),
+            scene_detect=os.getenv("SCENE_DETECT", "true").strip().lower() not in ("0", "false", "no", "off"),
+            scene_threshold=float(os.getenv("SCENE_THRESHOLD", "0.025")),
+            scene_heartbeat_seconds=int(os.getenv("SCENE_HEARTBEAT_SECONDS", "15")),
             chunk_minutes=int(os.getenv("CHUNK_MINUTES", "30")),
             max_merged_chars=int(os.getenv("MAX_MERGED_CHARS", "24000")),
+            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip(),
+            openai_model=os.getenv("OPENAI_MODEL", "gpt-4.1").strip(),
+            deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+            custom_llm_base_url=os.getenv("CUSTOM_LLM_BASE_URL", "").strip(),
+            custom_llm_api_key=os.getenv("CUSTOM_LLM_API_KEY", "").strip(),
+            custom_llm_model=os.getenv("CUSTOM_LLM_MODEL", "").strip(),
+            notion_api_key=os.getenv("NOTION_API_KEY", "").strip(),
+            notion_parent_page_id=os.getenv("NOTION_PARENT_PAGE_ID", "").strip(),
             icloud_root=icloud_root,
             icloud_target_subpath=os.getenv("ICLOUD_TARGET_SUBPATH", "").strip(),
             work_dir=default_work,
@@ -172,8 +200,20 @@ def save_user_env(updates: Dict[str, str], env_path: Path | None = None) -> Path
         "GEMINI_API_KEY",
         "GEMINI_EYE_MODELS",
         "EYE_FPS",
+        "SCENE_DETECT",
+        "SCENE_THRESHOLD",
+        "SCENE_HEARTBEAT_SECONDS",
         "CHUNK_MINUTES",
         "MAX_MERGED_CHARS",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_MODEL",
+        "DEEPSEEK_API_KEY",
+        "CUSTOM_LLM_BASE_URL",
+        "CUSTOM_LLM_API_KEY",
+        "CUSTOM_LLM_MODEL",
+        "NOTION_API_KEY",
+        "NOTION_PARENT_PAGE_ID",
         "OUTPUT_DIR",
         "ICLOUD_ROOT",
         "ICLOUD_TARGET_SUBPATH",

@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """
-course2notion-b1 Native macOS Desktop GUI (powered by pywebview / WKWebView).
-Drag & drop Video / Audio / PDF / Docx / PPTX -> Confirm -> Live Progress -> Claim .md files!
+Course2Notion v3.0 — Lightweight Cloud Course Transcription Desktop App (macOS WKWebView).
+Features:
+  - Multi-format Drag & Drop (Video / Audio / DOCX / PDF / PPTX / MD)
+  - Batch Task Queue (sequential multi-course processing with live progress)
+  - Smart Scene Change Detection + Free-tier Ear/Eye Separation
+  - Multi-Provider Cloud LLM Note Synthesis & Side-by-Side Model Comparison
+  - Optional One-Click Notion API Sync
+  - In-App Settings (saves securely to ~/.config/course2notion-b1/.env)
 """
 
 from __future__ import annotations
@@ -11,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,8 +30,10 @@ from doc_parser import parse_materials_to_markdown
 from ear_transcriber import transcribe_ear
 from exporter import build_delivery_package
 from eye_analyzer import analyze_eye
-from icloud_locator import ensure_icloud_downloaded, locate_icloud_test_files
+from icloud_locator import locate_icloud_test_files
 from media_processor import load_cached_manifest, process_audio_only, process_media
+from note_synthesizer import list_available_llm_targets, synthesize_notes_multi
+from notion_sync import push_markdown_to_notion
 from utils import (
     AUDIO_EXTENSIONS,
     DOC_EXTENSIONS,
@@ -35,8 +44,6 @@ from utils import (
     sanitize_filename,
     save_json,
 )
-
-ALL_SUPPORTED = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | DOC_EXTENSIONS
 
 
 def _copy_to_clipboard(text: str) -> None:
@@ -72,10 +79,13 @@ class Course2NotionAPI:
         self.window: Optional[webview.Window] = None
         self._lock = threading.Lock()
         self.staged_files: List[Dict[str, Any]] = []
+        self.queue: List[Dict[str, Any]] = []
+        self._queue_running = False
         self.job: Dict[str, Any] = {
             "status": "idle",  # idle | running | done | error
             "progress": 0,
             "headline": "准备就绪",
+            "active_task_id": "",
             "stages": {
                 "doc": "pending",
                 "media": "pending",
@@ -95,8 +105,8 @@ class Course2NotionAPI:
         ts = time.strftime("%H:%M:%S")
         with self._lock:
             self.job["logs"].append(f"[{ts}] {msg}")
-            if len(self.job["logs"]) > 200:
-                self.job["logs"] = self.job["logs"][-200:]
+            if len(self.job["logs"]) > 250:
+                self.job["logs"] = self.job["logs"][-250:]
 
     def _set_job(self, **kwargs: Any) -> None:
         with self._lock:
@@ -106,8 +116,15 @@ class Course2NotionAPI:
         with self._lock:
             self.job["stages"][stage] = state
 
+    def _update_queue_item(self, task_id: str, **kwargs: Any) -> None:
+        with self._lock:
+            for item in self.queue:
+                if item["id"] == task_id:
+                    item.update(kwargs)
+                    break
+
     # ------------------------------------------------------------------
-    # File staging APIs
+    # File staging & Batch Queue APIs
     # ------------------------------------------------------------------
     def add_paths(self, raw_paths: List[str]) -> Dict[str, Any]:
         added = 0
@@ -152,11 +169,7 @@ class Course2NotionAPI:
             existing.add(sp)
             added += 1
 
-        return {
-            "files": self.staged_files,
-            "added": added,
-            "skipped": skipped,
-        }
+        return {"files": self.staged_files, "added": added, "skipped": skipped}
 
     def remove_file(self, path: str) -> List[Dict[str, Any]]:
         self.staged_files = [f for f in self.staged_files if f["path"] != path]
@@ -179,9 +192,7 @@ class Course2NotionAPI:
         dialog_type = getattr(webview, "FileDialog", None)
         open_const = dialog_type.OPEN if dialog_type else webview.OPEN_DIALOG
         result = self.window.create_file_dialog(
-            open_const,
-            allow_multiple=True,
-            file_types=file_types,
+            open_const, allow_multiple=True, file_types=file_types
         )
         if not result:
             return {"files": self.staged_files, "added": 0, "skipped": []}
@@ -203,78 +214,144 @@ class Course2NotionAPI:
             res["message"] = f"已加载 iCloud 课程：{loc.video_path.name}"
             return res
         except Exception as exc:
-            return {
-                "ok": False,
-                "error": str(exc),
-                "files": self.staged_files,
-            }
+            return {"ok": False, "error": str(exc), "files": self.staged_files}
 
-    # ------------------------------------------------------------------
-    # Pipeline execution
-    # ------------------------------------------------------------------
-    def start_job(self, force: bool = False, keep_tmp: bool = False) -> Dict[str, Any]:
+    def enqueue_staged(self, force: bool = False, keep_tmp: bool = False) -> Dict[str, Any]:
+        """Convert staged files into 1 or more batch queue tasks (1 task per video/audio)."""
+        videos = [f["path"] for f in self.staged_files if f["kind"] == "video"]
+        audios = [f["path"] for f in self.staged_files if f["kind"] == "audio"]
+        docs = [f["path"] for f in self.staged_files if f["kind"] == "doc"]
+
+        if not videos and not audios and not docs:
+            return {"ok": False, "error": "请先拖入至少一个视频、音频或讲义文件"}
+
+        created: List[Dict[str, Any]] = []
+        media_list = [("video", v) for v in videos] + [("audio", a) for a in audios]
+
+        if not media_list:
+            # Document-only task
+            title = Path(docs[0]).stem
+            created.append(
+                {
+                    "id": uuid.uuid4().hex[:8],
+                    "title": title,
+                    "media_kind": "doc_only",
+                    "media_path": "",
+                    "doc_paths": list(docs),
+                    "force": bool(force),
+                    "keep_tmp": bool(keep_tmp),
+                    "status": "pending",
+                    "progress": 0,
+                    "output_dir": "",
+                    "error": "",
+                }
+            )
+        else:
+            # If multiple media files dropped together with docs, attach docs to each (or matching stem)
+            for kind, mpath in media_list:
+                mp = Path(mpath)
+                matched_docs = [d for d in docs if mp.stem.lower() in Path(d).stem.lower()]
+                assigned_docs = matched_docs if matched_docs else list(docs)
+                created.append(
+                    {
+                        "id": uuid.uuid4().hex[:8],
+                        "title": mp.stem,
+                        "media_kind": kind,
+                        "media_path": mpath,
+                        "doc_paths": assigned_docs,
+                        "force": bool(force),
+                        "keep_tmp": bool(keep_tmp),
+                        "status": "pending",
+                        "progress": 0,
+                        "output_dir": "",
+                        "error": "",
+                    }
+                )
+
         with self._lock:
-            if self.job["status"] == "running":
-                return {"ok": False, "error": "已有任务正在运行中"}
+            self.queue.extend(created)
+        self.staged_files = []
+        return {"ok": True, "added": len(created), "queue": self.get_queue()}
 
+    def get_queue(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return json.loads(json.dumps(self.queue))
+
+    def remove_queue_item(self, task_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            self.queue = [q for q in self.queue if not (q["id"] == task_id and q["status"] != "running")]
+        return self.get_queue()
+
+    def clear_finished_queue(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            self.queue = [q for q in self.queue if q["status"] in ("pending", "running")]
+        return self.get_queue()
+
+    def start_job(self, force: bool = False, keep_tmp: bool = False) -> Dict[str, Any]:
+        """Enqueue staged files (if any) and start processing the batch queue."""
         self.settings = Settings.load()
         missing = self.settings.validate_api_keys()
         if missing:
             return {
                 "ok": False,
-                "error": "请在 .env 中填写以下 API Key：" + ", ".join(missing),
+                "error": "请先在右上角「⚙️ 设置」中填写 API Key：" + ", ".join(missing),
             }
 
-        videos = [Path(f["path"]) for f in self.staged_files if f["kind"] == "video"]
-        audios = [Path(f["path"]) for f in self.staged_files if f["kind"] == "audio"]
-        docs = [Path(f["path"]) for f in self.staged_files if f["kind"] == "doc"]
-
-        if not videos and not audios and not docs:
-            return {"ok": False, "error": "请先拖入至少一个视频、音频或讲义文件"}
+        if self.staged_files:
+            enq = self.enqueue_staged(force=force, keep_tmp=keep_tmp)
+            if not enq.get("ok"):
+                return enq
 
         with self._lock:
-            self.job = {
-                "status": "running",
-                "progress": 5,
-                "headline": "正在初始化任务...",
-                "stages": {
-                    "doc": "pending",
-                    "media": "pending",
-                    "cloud": "pending",
-                    "export": "pending",
-                },
-                "logs": [],
-                "error": "",
-                "output_dir": "",
-                "deliverables": [],
-            }
+            has_pending = any(q["status"] in ("pending", "error") for q in self.queue)
+            if not has_pending:
+                return {"ok": False, "error": "队列中没有待处理的任务"}
+            for q in self.queue:
+                if q["status"] == "error":
+                    q["status"] = "pending"
+                    q["error"] = ""
+            if self._queue_running:
+                return {"ok": True, "message": "已加入正在运行的批量队列"}
+            self._queue_running = True
 
-        t = threading.Thread(
-            target=self._run_worker,
-            args=(videos, audios, docs, bool(force), bool(keep_tmp)),
-            daemon=True,
-        )
+        t = threading.Thread(target=self._run_queue_worker, daemon=True)
         t.start()
         return {"ok": True}
 
-    def _run_worker(
-        self,
-        videos: List[Path],
-        audios: List[Path],
-        docs: List[Path],
-        force: bool,
-        keep_tmp: bool,
-    ) -> None:
+    def _run_queue_worker(self) -> None:
         try:
-            primary_media = videos[0] if videos else (audios[0] if audios else None)
-            is_video = bool(videos)
-            is_audio_only = (not is_video) and bool(audios)
+            while True:
+                with self._lock:
+                    next_task = next((q for q in self.queue if q["status"] == "pending"), None)
+                if next_task is None:
+                    break
+                self._execute_single_task(next_task)
+        finally:
+            with self._lock:
+                self._queue_running = False
 
-            lesson_name = (
-                primary_media.stem
-                if primary_media is not None
-                else (docs[0].stem if docs else "B1_Course")
-            )
+    def _execute_single_task(self, task: Dict[str, Any]) -> None:
+        task_id = task["id"]
+        self._update_queue_item(task_id, status="running", progress=5, error="")
+        self._set_job(
+            status="running",
+            progress=5,
+            active_task_id=task_id,
+            headline=f"正在处理：{task['title']}...",
+            stages={"doc": "pending", "media": "pending", "cloud": "pending", "export": "pending"},
+            error="",
+        )
+        self._log(f"━━━ 开始任务 [{task['title']}] ━━━")
+
+        try:
+            self.settings = Settings.load()
+            media_kind = task["media_kind"]
+            primary_media = Path(task["media_path"]) if task["media_path"] else None
+            docs = [Path(d) for d in task["doc_paths"]]
+            force = bool(task.get("force", False))
+            keep_tmp = bool(task.get("keep_tmp", False))
+
+            lesson_name = task["title"]
             safe_stem = sanitize_filename(lesson_name)
             work_root = self.settings.work_dir / safe_stem
             tmp_dir = work_root / "tmp"
@@ -291,74 +368,61 @@ class Course2NotionAPI:
             status.setdefault("stages", {})
             save_json(status_path, status)
 
-            # ---- Stage 1A: Parse all reference docs (docx / pdf / pptx / txt / md) ----
+            # Stage 1A: Docs
             self._set_stage("doc", "running")
-            self._set_job(progress=12, headline="阶段 1/4：正在解析随堂讲义（Docx / PDF / PPTX）...")
-            self._log(f"开始解析 {len(docs)} 份讲义资料...")
+            self._set_job(progress=12, headline=f"[{lesson_name}] 阶段 1/4：解析随堂讲义...")
+            self._update_queue_item(task_id, progress=12)
             docx_md_path = cache_dir / "00_teacher_docx.md"
             doc_text = parse_materials_to_markdown(docs, docx_md_path)
-            self._log(f"✅ 讲义解析完成：00_teacher_docx.md（{len(doc_text):,} 字）")
+            self._log(f"✅ 讲义解析完成：{len(doc_text):,} 字")
             self._set_stage("doc", "done")
-            status["stages"]["docx"] = {"done": True, "updated_at": now_iso()}
-            save_json(status_path, status)
 
-            # ---- Stage 1B: FFmpeg media processing ----
+            # Stage 1B: FFmpeg Media
             ear_md_path = cache_dir / "01_ear_transcript.md"
             eye_md_path = cache_dir / "02_eye_visual.md"
             artifacts = None
             total_duration = 0.0
 
             self._set_stage("media", "running")
-            if primary_media is None:
-                self._log("ℹ️ 纯文档模式：未包含音视频，跳过 FFmpeg 预处理。")
+            if media_kind == "doc_only" or primary_media is None:
+                self._log("ℹ️ 纯文档模式，跳过音视频处理")
                 self._set_stage("media", "done")
-                self._set_job(progress=40, headline="纯文档模式：跳过音视频预处理")
-            elif is_audio_only:
-                self._set_job(progress=25, headline="阶段 2/4：正在规范化音频轨...")
-                self._log(f"🎧 纯音频模式：提取标准化音轨 ({primary_media.name})...")
+            elif media_kind == "audio":
+                self._set_job(progress=28, headline=f"[{lesson_name}] 阶段 2/4：规范化音轨...")
+                self._update_queue_item(task_id, progress=28)
                 artifacts = process_audio_only(primary_media, tmp_dir, force=force)
                 total_duration = artifacts.total_duration
-                self._log(f"✅ 音频处理完成，时长 {format_duration_human(total_duration)}")
+                self._log(f"✅ 音频处理完成（{format_duration_human(total_duration)}）")
                 self._set_stage("media", "done")
             else:
-                self._set_job(progress=25, headline="阶段 2/4：FFmpeg 正在并发剥离音轨与静音分片...")
+                mode_tag = "智能场景抽帧" if self.settings.scene_detect else f"固定 {self.settings.eye_fps}fps"
+                self._set_job(progress=28, headline=f"[{lesson_name}] 阶段 2/4：FFmpeg 音画分离 ({mode_tag})...")
+                self._update_queue_item(task_id, progress=28)
                 need_ear = force or not (ear_md_path.exists() and ear_md_path.stat().st_size > 100)
                 need_eye = force or not (eye_md_path.exists() and eye_md_path.stat().st_size > 100)
                 artifacts = None if force else load_cached_manifest(tmp_dir)
                 if artifacts is None and (need_ear or need_eye):
-                    self._log(f"🎬 FFmpeg 正在处理视频：{primary_media.name}")
                     artifacts = process_media(primary_media, tmp_dir, self.settings, force=force)
-                elif artifacts is not None:
-                    self._log(f"♻️ 复用已缓存 FFmpeg 产物（{len(artifacts.eye_chunks)} 个静音分片）")
                 total_duration = (
                     artifacts.total_duration
                     if artifacts is not None
                     else float(status.get("total_duration") or 0.0)
                 )
-                self._log(f"✅ 音画预处理完成，总时长 {format_duration_human(total_duration)}")
+                self._log(f"✅ 音画预处理完成（{format_duration_human(total_duration)}）")
                 self._set_stage("media", "done")
 
             status["total_duration"] = total_duration
             save_json(status_path, status)
 
-            # ---- Stage 2: Cloud Recognition (Ear + Eye) ----
+            # Stage 2: Cloud Recognition
             self._set_stage("cloud", "running")
-            if primary_media is None:
-                ear_md_path.write_text(
-                    "# 专职耳朵 (01_ear_transcript)\n\n> 本次为纯文档模式，无音频输入。\n",
-                    encoding="utf-8",
-                )
-                eye_md_path.write_text(
-                    "# 专职眼睛 (02_eye_visual)\n\n> 本次为纯文档模式，无视频画面输入。\n",
-                    encoding="utf-8",
-                )
+            if media_kind == "doc_only" or primary_media is None:
+                ear_md_path.write_text("# 专职耳朵\n\n> 纯文档模式，无音频。\n", encoding="utf-8")
+                eye_md_path.write_text("# 专职眼睛\n\n> 纯文档模式，无画面。\n", encoding="utf-8")
                 self._set_stage("cloud", "done")
-            elif is_audio_only:
-                self._set_job(
-                    progress=55,
-                    headline=f"阶段 3/4：专职耳朵 ({self.settings.ear_provider}) 正在逐字听写...",
-                )
-                self._log(f"🎧 启动专职耳朵 ASR ({self.settings.ear_provider})...")
+            elif media_kind == "audio":
+                self._set_job(progress=58, headline=f"[{lesson_name}] 阶段 3/4：专职耳朵 ({self.settings.ear_provider}) 听写中...")
+                self._update_queue_item(task_id, progress=58)
                 ear_meta = transcribe_ear(
                     audio_path=artifacts.audio_path,
                     total_duration=total_duration,
@@ -367,19 +431,11 @@ class Course2NotionAPI:
                     force=force,
                 )
                 self._log(f"✅ 专职耳朵完成（{ear_meta.get('char_count', 0):,} 字）")
-                eye_md_path.write_text(
-                    "# 专职眼睛 (02_eye_visual)\n\n> 本次为纯音频输入，无视频 PPT/板书画面。\n",
-                    encoding="utf-8",
-                )
-                status["stages"]["ear"] = {"done": True, "updated_at": now_iso(), **ear_meta}
-                status["stages"]["eye"] = {"done": True, "skipped": True, "updated_at": now_iso()}
+                eye_md_path.write_text("# 专职眼睛\n\n> 纯音频模式，无视频画面。\n", encoding="utf-8")
                 self._set_stage("cloud", "done")
             else:
-                self._set_job(
-                    progress=50,
-                    headline="阶段 3/4：双轨并发云端识别中（耳朵 ASR + 眼睛 Gemini）...",
-                )
-                self._log("⚡ 启动双轨并发：AssemblyAI/Deepgram 耳朵 + Gemini 免费模型池眼睛...")
+                self._set_job(progress=52, headline=f"[{lesson_name}] 阶段 3/4：双轨并发云端识别中（耳朵 + 眼睛）...")
+                self._update_queue_item(task_id, progress=52)
 
                 def _ear():
                     res = transcribe_ear(
@@ -389,8 +445,9 @@ class Course2NotionAPI:
                         settings=self.settings,
                         force=force,
                     )
-                    self._log(f"✅ 专职耳朵听写完成（{res.get('char_count', 0):,} 字）")
+                    self._log(f"✅ 专职耳朵完成（{res.get('char_count', 0):,} 字）")
                     self._set_job(progress=72)
+                    self._update_queue_item(task_id, progress=72)
                     return res
 
                 def _eye():
@@ -402,41 +459,37 @@ class Course2NotionAPI:
                         settings=self.settings,
                         force=force,
                     )
-                    self._log(f"✅ 专职眼睛画面识别完成（{res.get('char_count', 0):,} 字）")
+                    self._log(f"✅ 专职眼睛完成（{res.get('char_count', 0):,} 字）")
                     self._set_job(progress=88)
+                    self._update_queue_item(task_id, progress=88)
                     return res
 
-                ear_err = None
-                eye_err = None
+                ear_err = eye_err = None
                 with ThreadPoolExecutor(max_workers=2) as pool:
-                    f_ear = pool.submit(_ear)
-                    f_eye = pool.submit(_eye)
+                    fe, fv = pool.submit(_ear), pool.submit(_eye)
                     try:
-                        ear_meta = f_ear.result()
-                        status["stages"]["ear"] = {"done": True, "updated_at": now_iso(), **ear_meta}
+                        fe.result()
                     except Exception as exc:
                         ear_err = exc
                         self._log(f"❌ 耳朵轨道失败: {exc}")
                     try:
-                        eye_meta = f_eye.result()
-                        status["stages"]["eye"] = {"done": True, "updated_at": now_iso(), **eye_meta}
+                        fv.result()
                     except Exception as exc:
                         eye_err = exc
                         self._log(f"❌ 眼睛轨道失败: {exc}")
 
-                save_json(status_path, status)
                 if ear_err or eye_err:
-                    msgs = []
-                    if ear_err:
-                        msgs.append(f"耳朵轨道: {ear_err}")
-                    if eye_err:
-                        msgs.append(f"眼睛轨道: {eye_err}")
-                    raise RuntimeError(" | ".join(msgs))
+                    raise RuntimeError(
+                        " | ".join(
+                            ([f"耳朵: {ear_err}"] if ear_err else [])
+                            + ([f"眼睛: {eye_err}"] if eye_err else [])
+                        )
+                    )
                 self._set_stage("cloud", "done")
 
-            # ---- Stage 3: Export & Package ----
+            # Stage 3: Export
             self._set_stage("export", "running")
-            self._set_job(progress=92, headline="阶段 4/4：正在打包三源融合交付包与 ChatGPT 提示词...")
+            self._set_job(progress=94, headline=f"[{lesson_name}] 阶段 4/4：打包交付包...")
             out_dir = build_delivery_package(
                 lesson_name=lesson_name,
                 total_duration=total_duration,
@@ -450,64 +503,111 @@ class Course2NotionAPI:
             )
             self._set_stage("export", "done")
             deliverables = self._scan_deliverables(out_dir)
-            self._log(f"🎉 全部完成！输出目录：{out_dir}")
+            self._update_queue_item(task_id, status="done", progress=100, output_dir=str(out_dir))
             self._set_job(
                 status="done",
                 progress=100,
-                headline=f"🎉 转录完成！共生成 {len(deliverables)} 份 Markdown 文件，可直接一键领取",
+                headline=f"🎉 《{lesson_name}》转录完成！共 {len(deliverables)} 份 Markdown 文件",
                 output_dir=str(out_dir),
                 deliverables=deliverables,
             )
+            self._log(f"🎉 完成交付：{out_dir}")
             subprocess.run(
                 [
                     "osascript",
                     "-e",
-                    f'display notification "《{lesson_name}》转录完成，快去领取 MD 笔记吧！" with title "course2notion-b1"',
+                    f'display notification "《{lesson_name}》转录完成，可一键直出笔记或同步 Notion！" with title "Course2Notion"',
                 ],
                 check=False,
             )
         except Exception as exc:
-            self._log(f"❌ 任务出错：{exc}")
-            self._set_job(
-                status="error",
-                headline="运行遇到错误（已完成阶段已自动缓存，可直接重试）",
-                error=str(exc),
-            )
+            self._log(f"❌ [{task['title']}] 失败：{exc}")
+            self._update_queue_item(task_id, status="error", error=str(exc))
+            self._set_job(status="error", headline=f"任务失败：{task['title']}", error=str(exc))
 
     def get_job_status(self) -> Dict[str, Any]:
         with self._lock:
-            return json.loads(json.dumps(self.job))
+            return {
+                **json.loads(json.dumps(self.job)),
+                "queue": json.loads(json.dumps(self.queue)),
+                "queue_running": self._queue_running,
+            }
 
     # ------------------------------------------------------------------
-    # Claim Deliverables & History
+    # Multi-LLM Direct Note Generation & Comparison + Notion Sync
+    # ------------------------------------------------------------------
+    def get_llm_targets(self) -> List[Dict[str, Any]]:
+        self.settings = Settings.load()
+        return list_available_llm_targets(self.settings)
+
+    def generate_notes_compare(self, out_dir: str, target_ids: List[str]) -> Dict[str, Any]:
+        try:
+            self.settings = Settings.load()
+            results = synthesize_notes_multi(
+                target_ids=target_ids,
+                out_dir=Path(out_dir),
+                settings=self.settings,
+            )
+            return {
+                "ok": True,
+                "results": results,
+                "deliverables": self._scan_deliverables(Path(out_dir)),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def sync_to_notion(self, md_path: str, title: str = "") -> Dict[str, Any]:
+        try:
+            self.settings = Settings.load()
+            p = Path(md_path)
+            page_title = title.strip() or p.parent.name
+            return push_markdown_to_notion(
+                md_path=p,
+                title=page_title,
+                notion_api_key=self.settings.notion_api_key,
+                parent_id=self.settings.notion_parent_page_id,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def open_url(self, url: str) -> Dict[str, Any]:
+        if url:
+            subprocess.run(["open", url], check=False)
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Deliverables & History
     # ------------------------------------------------------------------
     def _scan_deliverables(self, out_dir: Path) -> List[Dict[str, Any]]:
         if not out_dir.exists():
             return []
         order_priority = {
-            "03_chatgpt_prompt.md": 1,
-            "04_merged_pack.md": 2,
-            "00_teacher_docx.md": 4,
-            "01_ear_transcript.md": 5,
-            "02_eye_visual.md": 6,
+            "03_chatgpt_prompt.md": 2,
+            "04_merged_pack.md": 3,
+            "00_teacher_docx.md": 5,
+            "01_ear_transcript.md": 6,
+            "02_eye_visual.md": 7,
         }
         items: List[Dict[str, Any]] = []
         for p in sorted(out_dir.rglob("*.md")):
             rel = str(p.relative_to(out_dir))
             try:
-                text = p.read_text(encoding="utf-8")
-                chars = len(text)
+                chars = len(p.read_text(encoding="utf-8"))
             except OSError:
                 chars = 0
-            prio = order_priority.get(rel, 3 if rel.startswith("parts/") else 9)
-            label_map = {
-                "03_chatgpt_prompt.md": "ChatGPT / AI 专用提示词",
-                "04_merged_pack.md": "三源融合完整合集包",
-                "00_teacher_docx.md": "随堂讲义解析基准",
-                "01_ear_transcript.md": "专职耳朵音频逐字稿",
-                "02_eye_visual.md": "专职眼睛 PPT/板书记录",
-            }
-            desc = label_map.get(rel, f"超长自动切分段 ({p.name})" if rel.startswith("parts/") else p.name)
+            if rel.startswith("05_notion_note_"):
+                prio = 1
+                desc = "✨ AI 直出精讲笔记（可直接同步 Notion）"
+            else:
+                prio = order_priority.get(rel, 4 if rel.startswith("parts/") else 9)
+                label_map = {
+                    "03_chatgpt_prompt.md": "AI 专用整理提示词",
+                    "04_merged_pack.md": "三源融合完整合集包",
+                    "00_teacher_docx.md": "随堂讲义解析基准",
+                    "01_ear_transcript.md": "专职耳朵音频逐字稿",
+                    "02_eye_visual.md": "专职眼睛 PPT/板书记录",
+                }
+                desc = label_map.get(rel, f"超长自动切分段 ({p.name})" if rel.startswith("parts/") else p.name)
             items.append(
                 {
                     "rel": rel,
@@ -523,6 +623,7 @@ class Course2NotionAPI:
         return items
 
     def list_history(self) -> List[Dict[str, Any]]:
+        self.settings = Settings.load()
         out_root = self.settings.output_dir
         if not out_root.exists():
             return []
@@ -557,17 +658,14 @@ class Course2NotionAPI:
         if not p.exists():
             return {"ok": False, "error": "文件不存在"}
         text = p.read_text(encoding="utf-8")
-        preview = text[:8000] + ("\n\n...（预览已截断，请点击复制或打开完整文件）" if len(text) > 8000 else "")
+        preview = text[:10000] + ("\n\n...（预览已截断，请点击复制或打开完整文件）" if len(text) > 10000 else "")
         return {"ok": True, "name": p.name, "chars": len(text), "content": preview}
 
     def open_in_finder(self, path: str) -> Dict[str, Any]:
         p = Path(path)
         if not p.exists():
             return {"ok": False, "error": "路径不存在"}
-        if p.is_file():
-            subprocess.run(["open", "-R", str(p)], check=False)
-        else:
-            subprocess.run(["open", str(p)], check=False)
+        subprocess.run(["open", "-R", str(p)] if p.is_file() else ["open", str(p)], check=False)
         return {"ok": True}
 
     def open_file_default(self, path: str) -> Dict[str, Any]:
@@ -578,8 +676,19 @@ class Course2NotionAPI:
         return {"ok": True}
 
     # ------------------------------------------------------------------
-    # In-App Settings API
+    # Settings API
     # ------------------------------------------------------------------
+    def pick_output_dir(self) -> Dict[str, Any]:
+        if self.window is None:
+            return {"ok": False, "path": ""}
+        dialog_type = getattr(webview, "FileDialog", None)
+        folder_const = dialog_type.FOLDER if dialog_type else webview.FOLDER_DIALOG
+        result = self.window.create_file_dialog(folder_const)
+        if not result:
+            return {"ok": False, "path": ""}
+        chosen = result[0] if isinstance(result, (list, tuple)) else str(result)
+        return {"ok": True, "path": chosen}
+
     def get_settings(self) -> Dict[str, Any]:
         self.settings = Settings.load()
         return {
@@ -589,9 +698,20 @@ class Course2NotionAPI:
             "deepgram_api_key": self.settings.deepgram_api_key,
             "gemini_api_key": self.settings.gemini_api_key,
             "gemini_eye_models": ",".join(self.settings.gemini_eye_models),
+            "scene_detect": self.settings.scene_detect,
+            "scene_threshold": str(self.settings.scene_threshold),
             "eye_fps": str(self.settings.eye_fps),
             "chunk_minutes": str(self.settings.chunk_minutes),
             "max_merged_chars": str(self.settings.max_merged_chars),
+            "openai_api_key": self.settings.openai_api_key,
+            "openai_base_url": self.settings.openai_base_url,
+            "openai_model": self.settings.openai_model,
+            "deepseek_api_key": self.settings.deepseek_api_key,
+            "custom_llm_base_url": self.settings.custom_llm_base_url,
+            "custom_llm_api_key": self.settings.custom_llm_api_key,
+            "custom_llm_model": self.settings.custom_llm_model,
+            "notion_api_key": self.settings.notion_api_key,
+            "notion_parent_page_id": self.settings.notion_parent_page_id,
             "output_dir": str(self.settings.output_dir),
             "env_path": str(self.settings.env_path),
             "missing_keys": self.settings.validate_api_keys(),
@@ -602,26 +722,29 @@ class Course2NotionAPI:
             updates = {
                 "EAR_PROVIDER": str(form.get("ear_provider", "assemblyai")).strip().lower(),
                 "ASSEMBLYAI_API_KEY": str(form.get("assemblyai_api_key", "")).strip(),
-                "ASSEMBLYAI_SPEECH_MODELS": str(
-                    form.get("assemblyai_speech_models", "assemblyai-stt-3-7,universal-2")
-                ).strip(),
+                "ASSEMBLYAI_SPEECH_MODELS": str(form.get("assemblyai_speech_models", "assemblyai-stt-3-7,universal-2")).strip(),
                 "DEEPGRAM_API_KEY": str(form.get("deepgram_api_key", "")).strip(),
                 "GEMINI_API_KEY": str(form.get("gemini_api_key", "")).strip(),
-                "GEMINI_EYE_MODELS": str(
-                    form.get("gemini_eye_models", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen")
-                ).strip(),
+                "GEMINI_EYE_MODELS": str(form.get("gemini_eye_models", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen")).strip(),
+                "SCENE_DETECT": "true" if form.get("scene_detect", True) else "false",
+                "SCENE_THRESHOLD": str(form.get("scene_threshold", "0.025")).strip(),
                 "EYE_FPS": str(form.get("eye_fps", "0.25")).strip(),
                 "CHUNK_MINUTES": str(form.get("chunk_minutes", "30")).strip(),
                 "MAX_MERGED_CHARS": str(form.get("max_merged_chars", "24000")).strip(),
+                "OPENAI_API_KEY": str(form.get("openai_api_key", "")).strip(),
+                "OPENAI_BASE_URL": str(form.get("openai_base_url", "https://api.openai.com/v1")).strip(),
+                "OPENAI_MODEL": str(form.get("openai_model", "gpt-4.1")).strip(),
+                "DEEPSEEK_API_KEY": str(form.get("deepseek_api_key", "")).strip(),
+                "CUSTOM_LLM_BASE_URL": str(form.get("custom_llm_base_url", "")).strip(),
+                "CUSTOM_LLM_API_KEY": str(form.get("custom_llm_api_key", "")).strip(),
+                "CUSTOM_LLM_MODEL": str(form.get("custom_llm_model", "")).strip(),
+                "NOTION_API_KEY": str(form.get("notion_api_key", "")).strip(),
+                "NOTION_PARENT_PAGE_ID": str(form.get("notion_parent_page_id", "")).strip(),
                 "OUTPUT_DIR": str(form.get("output_dir", "")).strip(),
             }
             saved_path = save_user_env(updates)
             self.settings = Settings.load()
-            return {
-                "ok": True,
-                "env_path": str(saved_path),
-                "missing_keys": self.settings.validate_api_keys(),
-            }
+            return {"ok": True, "env_path": str(saved_path), "missing_keys": self.settings.validate_api_keys()}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -631,11 +754,11 @@ HTML_UI = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>德语 B1 课程转录 · course2notion-b1</title>
+<title>Course2Notion · 轻量云端课程转录工作台</title>
 <style>
   :root {
     --bg: #f4f6fb;
-    --surface: rgba(255, 255, 255, 0.92);
+    --surface: rgba(255, 255, 255, 0.93);
     --surface-solid: #ffffff;
     --border: rgba(15, 23, 42, 0.09);
     --text: #0f172a;
@@ -652,542 +775,204 @@ HTML_UI = r"""<!DOCTYPE html>
     --shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
     --radius: 16px;
   }
-
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif;
     background: radial-gradient(circle at top right, #e0e7ff 0%, #f4f6fb 45%, #eef2ff 100%);
     color: var(--text);
     min-height: 100vh;
-    padding: 20px 24px 28px;
+    padding: 18px 22px 28px;
     user-select: none;
     -webkit-font-smoothing: antialiased;
   }
-
-  .app-shell {
-    max-width: 920px;
-    margin: 0 auto;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  /* Header */
-  .topbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
+  .app-shell { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 12px; }
   .brand-badge {
-    width: 42px;
-    height: 42px;
-    border-radius: 12px;
+    width: 42px; height: 42px; border-radius: 12px;
     background: linear-gradient(135deg, #312e81 0%, #4f46e5 60%, #f59e0b 100%);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: white;
-    font-weight: 800;
-    font-size: 17px;
+    display: flex; align-items: center; justify-content: center;
+    color: white; font-weight: 800; font-size: 15px;
     box-shadow: 0 6px 16px rgba(79, 70, 229, 0.28);
   }
-  .brand h1 {
-    font-size: 19px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-  .brand p {
-    font-size: 12px;
-    color: var(--muted);
-    margin-top: 2px;
-  }
+  .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+  .brand p { font-size: 12px; color: var(--muted); margin-top: 2px; }
 
   .tabs {
-    display: flex;
-    background: rgba(255, 255, 255, 0.72);
-    border: 1px solid var(--border);
-    padding: 4px;
-    border-radius: 12px;
-    gap: 4px;
+    display: flex; background: rgba(255, 255, 255, 0.78);
+    border: 1px solid var(--border); padding: 4px; border-radius: 12px; gap: 4px;
   }
   .tab-btn {
-    border: none;
-    background: transparent;
-    padding: 7px 14px;
-    border-radius: 9px;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--muted);
-    cursor: pointer;
-    transition: all 0.18s ease;
+    border: none; background: transparent; padding: 7px 14px; border-radius: 9px;
+    font-size: 13px; font-weight: 600; color: var(--muted); cursor: pointer; transition: all 0.16s;
   }
-  .tab-btn.active {
-    background: var(--surface-solid);
-    color: var(--primary);
-    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
-  }
+  .tab-btn.active { background: white; color: var(--primary); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08); }
 
-  /* Card */
   .card {
-    background: var(--surface);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 20px;
-    box-shadow: var(--shadow);
+    background: var(--surface); backdrop-filter: blur(18px);
+    border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px 20px; box-shadow: var(--shadow);
   }
-
-  /* Dropzone */
   .dropzone {
-    border: 2px dashed rgba(79, 70, 229, 0.30);
-    border-radius: 14px;
-    background: linear-gradient(180deg, rgba(79, 70, 229, 0.03) 0%, rgba(255, 255, 255, 0.6) 100%);
-    padding: 30px 20px;
-    text-align: center;
-    cursor: pointer;
-    transition: all 0.2s ease;
+    border: 2px dashed rgba(79, 70, 229, 0.30); border-radius: 14px;
+    background: linear-gradient(180deg, rgba(79, 70, 229, 0.03) 0%, rgba(255, 255, 255, 0.65) 100%);
+    padding: 26px 20px; text-align: center; cursor: pointer; transition: all 0.2s;
   }
-  .dropzone:hover, .dropzone.dragover {
-    border-color: var(--primary);
-    background: rgba(79, 70, 229, 0.08);
-    transform: translateY(-1px);
-  }
-  .drop-icon {
-    font-size: 36px;
-    margin-bottom: 8px;
-  }
-  .drop-title {
-    font-size: 15px;
-    font-weight: 700;
-    color: var(--text);
-  }
-  .drop-sub {
-    font-size: 12.5px;
-    color: var(--muted);
-    margin-top: 5px;
-    line-height: 1.5;
-  }
-  .format-pills {
-    display: flex;
-    justify-content: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 12px;
-  }
-  .pill {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: white;
-    border: 1px solid var(--border);
-    color: var(--muted);
-  }
+  .dropzone:hover, .dropzone.dragover { border-color: var(--primary); background: rgba(79, 70, 229, 0.08); transform: translateY(-1px); }
+  .drop-title { font-size: 15px; font-weight: 700; margin-top: 6px; }
+  .drop-sub { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+  .format-pills { display: flex; justify-content: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .pill { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: white; border: 1px solid var(--border); color: var(--muted); }
 
-  .quick-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: 14px;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  /* Buttons */
+  .quick-bar { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; gap: 8px; flex-wrap: wrap; }
   .btn {
-    border: none;
-    border-radius: 10px;
-    padding: 9px 15px;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    transition: all 0.16s ease;
+    border: none; border-radius: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: all 0.16s;
   }
-  .btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-  .btn-primary {
-    background: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
-    color: white;
-    box-shadow: 0 6px 16px rgba(79, 70, 229, 0.25);
-  }
-  .btn-primary:hover:not(:disabled) {
-    background: linear-gradient(135deg, #4338ca 0%, #4f46e5 100%);
-    transform: translateY(-1px);
-  }
-  .btn-secondary {
-    background: white;
-    color: var(--text);
-    border: 1px solid var(--border);
-  }
-  .btn-secondary:hover:not(:disabled) {
-    background: #f8fafc;
-    border-color: rgba(79, 70, 229, 0.35);
-  }
-  .btn-success {
-    background: var(--green);
-    color: white;
-  }
-  .btn-success:hover:not(:disabled) {
-    background: #059669;
-  }
-  .btn-ghost {
-    background: transparent;
-    color: var(--muted);
-    padding: 6px 10px;
-  }
-  .btn-ghost:hover {
-    color: var(--red);
-    background: var(--red-soft);
-  }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: linear-gradient(135deg, #4f46e5, #6366f1); color: white; box-shadow: 0 5px 14px rgba(79, 70, 229, 0.25); }
+  .btn-primary:hover:not(:disabled) { background: linear-gradient(135deg, #4338ca, #4f46e5); }
+  .btn-secondary { background: white; color: var(--text); border: 1px solid var(--border); }
+  .btn-secondary:hover:not(:disabled) { background: #f8fafc; border-color: rgba(79, 70, 229, 0.35); }
+  .btn-success { background: var(--green); color: white; }
+  .btn-success:hover:not(:disabled) { background: #059669; }
+  .btn-ghost { background: transparent; color: var(--muted); padding: 5px 9px; }
+  .btn-ghost:hover { color: var(--red); background: var(--red-soft); }
+  .btn-xs { font-size: 11.5px; padding: 5px 10px; border-radius: 8px; }
 
-  /* Staged File List */
-  .staged-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 14px;
+  .staged-list, .queue-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+  .file-row, .queue-row {
+    display: flex; align-items: center; justify-content: space-between;
+    background: white; border: 1px solid var(--border); border-radius: 11px; padding: 9px 13px; gap: 10px;
   }
-  .file-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    background: white;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 10px 14px;
-    gap: 10px;
-  }
-  .file-left {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-  .kind-tag {
-    font-size: 11px;
-    font-weight: 700;
-    padding: 3px 8px;
-    border-radius: 7px;
-    white-space: nowrap;
-  }
+  .file-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .kind-tag { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 7px; white-space: nowrap; }
   .kind-video { background: var(--primary-soft); color: var(--primary); }
   .kind-audio { background: var(--amber-soft); color: #b45309; }
   .kind-doc   { background: var(--green-soft); color: #047857; }
-  .file-name {
-    font-size: 13.5px;
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .file-meta {
-    font-size: 11.5px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
+  .q-pending { background: #f1f5f9; color: #475569; }
+  .q-running { background: var(--primary-soft); color: var(--primary); }
+  .q-done    { background: var(--green-soft); color: #047857; }
+  .q-error   { background: var(--red-soft); color: #b91c1c; }
+  .file-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 
-  /* Confirm Footer */
   .confirm-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: 16px;
-    padding-top: 14px;
-    border-top: 1px solid var(--border);
-    gap: 12px;
-    flex-wrap: wrap;
+    display: flex; align-items: center; justify-content: space-between;
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); gap: 10px; flex-wrap: wrap;
   }
-  .options {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    font-size: 12.5px;
-    color: var(--muted);
-  }
-  .options label {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-  }
+  .options { display: flex; align-items: center; gap: 12px; font-size: 12.5px; color: var(--muted); }
+  .options label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 
-  /* Progress Section */
-  .progress-wrap {
-    margin-top: 4px;
-  }
-  .progress-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 10px;
-  }
-  .progress-title {
-    font-size: 14px;
-    font-weight: 700;
-  }
-  .progress-pct {
-    font-size: 14px;
-    font-weight: 800;
-    color: var(--primary);
-  }
-  .bar-track {
-    width: 100%;
-    height: 10px;
-    background: rgba(15, 23, 42, 0.08);
-    border-radius: 999px;
-    overflow: hidden;
-  }
+  .progress-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .progress-title { font-size: 13.5px; font-weight: 700; }
+  .progress-pct { font-size: 14px; font-weight: 800; color: var(--primary); }
+  .bar-track { width: 100%; height: 9px; background: rgba(15, 23, 42, 0.08); border-radius: 999px; overflow: hidden; }
   .bar-fill {
-    height: 100%;
-    width: 0%;
+    height: 100%; width: 0%;
     background: linear-gradient(90deg, #4f46e5, #818cf8, #10b981);
-    background-size: 200% 100%;
-    border-radius: 999px;
-    transition: width 0.4s ease;
+    background-size: 200% 100%; border-radius: 999px; transition: width 0.35s ease;
     animation: shimmer 2.2s linear infinite;
   }
-  @keyframes shimmer {
-    0% { background-position: 0% 50%; }
-    100% { background-position: 200% 50%; }
-  }
-
-  .stages-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 8px;
-    margin-top: 14px;
-  }
+  @keyframes shimmer { 0% { background-position: 0% 50%; } 100% { background-position: 200% 50%; } }
+  .stages-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px; }
   .stage-box {
-    background: white;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 9px 10px;
-    font-size: 12px;
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    color: var(--muted);
-    font-weight: 600;
+    background: white; border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 10px; font-size: 12px; color: var(--muted); font-weight: 600;
   }
-  .stage-box.running {
-    border-color: var(--primary);
-    background: var(--primary-soft);
-    color: var(--primary);
-  }
-  .stage-box.done {
-    border-color: rgba(16, 185, 129, 0.4);
-    background: var(--green-soft);
-    color: #047857;
-  }
-
+  .stage-box.running { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
+  .stage-box.done { border-color: rgba(16, 185, 129, 0.4); background: var(--green-soft); color: #047857; }
   .log-box {
-    margin-top: 12px;
-    background: #0f172a;
-    color: #cbd5e1;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11.5px;
-    line-height: 1.55;
-    padding: 12px 14px;
-    border-radius: 10px;
-    max-height: 170px;
-    overflow-y: auto;
-    user-select: text;
-    white-space: pre-wrap;
+    margin-top: 10px; background: #0f172a; color: #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.5;
+    padding: 10px 12px; border-radius: 10px; max-height: 150px; overflow-y: auto; user-select: text; white-space: pre-wrap;
   }
 
-  /* Deliverables */
-  .deliver-hero {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px;
-    background: linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(79, 70, 229, 0.08));
-    border: 1px solid rgba(16, 185, 129, 0.25);
-    border-radius: 12px;
-    padding: 14px 16px;
-    margin-bottom: 14px;
+  .deliver-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .md-card { background: white; border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .md-title { font-size: 13px; font-weight: 700; }
+  .md-desc { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .md-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+  .llm-panel {
+    margin-top: 12px; padding: 13px 15px; border-radius: 12px;
+    background: linear-gradient(135deg, rgba(79, 70, 229, 0.06), rgba(16, 185, 129, 0.06));
+    border: 1px solid rgba(79, 70, 229, 0.2);
   }
-  .deliver-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 10px;
+  .llm-checks { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+  .llm-chip {
+    display: inline-flex; align-items: center; gap: 6px; background: white;
+    border: 1px solid var(--border); padding: 6px 10px; border-radius: 9px; font-size: 12px; cursor: pointer;
   }
-  .md-card {
-    background: white;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 12px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+  .llm-chip.disabled { opacity: 0.48; }
+
+  .compare-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  .compare-col {
+    border: 1px solid var(--border); border-radius: 12px; background: #f8fafc;
+    display: flex; flex-direction: column; max-height: 62vh; overflow: hidden;
   }
-  .md-card-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 8px;
+  .compare-col-head {
+    padding: 10px 12px; background: white; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
   }
-  .md-title {
-    font-size: 13.5px;
-    font-weight: 700;
-    color: var(--text);
-  }
-  .md-desc {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 2px;
-  }
-  .md-actions {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .btn-xs {
-    font-size: 11.5px;
-    padding: 5px 10px;
-    border-radius: 8px;
+  .compare-col-body {
+    padding: 12px; overflow-y: auto; font-family: ui-monospace, Menlo, monospace;
+    font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; user-select: text;
   }
 
-  /* Modal Preview */
+  .form-section-title {
+    grid-column: 1 / -1; font-size: 12.5px; font-weight: 800; color: var(--primary);
+    margin-top: 8px; padding-bottom: 4px; border-bottom: 1px solid var(--border);
+  }
+  .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .form-field { display: flex; flex-direction: column; gap: 4px; }
+  .form-field.full { grid-column: 1 / -1; }
+  .form-field label { font-size: 12px; font-weight: 700; }
+  .form-field input, .form-field select {
+    border: 1px solid var(--border); border-radius: 9px; padding: 8px 11px; font-size: 12.5px;
+    background: white; color: var(--text); outline: none; user-select: text;
+  }
+  .form-field input:focus, .form-field select:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+  .form-hint { font-size: 11px; color: var(--muted); }
+
   .modal-bg {
-    position: fixed;
-    inset: 0;
-    background: rgba(15, 23, 42, 0.45);
-    backdrop-filter: blur(4px);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-    z-index: 99;
+    position: fixed; inset: 0; background: rgba(15, 23, 42, 0.48); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; padding: 20px; z-index: 99;
   }
   .modal-bg.open { display: flex; }
   .modal-box {
-    background: white;
-    border-radius: 16px;
-    width: 100%;
-    max-width: 760px;
-    max-height: 82vh;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    box-shadow: 0 24px 60px rgba(15, 23, 42, 0.25);
+    background: white; border-radius: 16px; width: 100%; max-width: 900px; max-height: 85vh;
+    display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 60px rgba(15, 23, 42, 0.25);
   }
-  .modal-head {
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .modal-body {
-    padding: 16px 18px;
-    overflow-y: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-    line-height: 1.6;
-    white-space: pre-wrap;
-    user-select: text;
-    color: #1e293b;
-  }
+  .modal-head { padding: 13px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+  .modal-body { padding: 14px 16px; overflow-y: auto; }
 
-  /* Toast */
   .toast {
-    position: fixed;
-    bottom: 20px;
-    left: 50%;
-    transform: translateX(-50%) translateY(20px);
-    background: #0f172a;
-    color: white;
-    padding: 10px 18px;
-    border-radius: 999px;
-    font-size: 13px;
-    font-weight: 600;
-    opacity: 0;
-    pointer-events: none;
-    transition: all 0.25s ease;
-    z-index: 100;
-    box-shadow: 0 10px 25px rgba(15, 23, 42, 0.25);
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(20px);
+    background: #0f172a; color: white; padding: 9px 18px; border-radius: 999px; font-size: 13px; font-weight: 600;
+    opacity: 0; pointer-events: none; transition: all 0.25s; z-index: 120;
   }
-  .toast.show {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0);
-  }
-
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
   .hidden { display: none !important; }
-  .form-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 12px;
-  }
-  .form-field {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  .form-field.full { grid-column: 1 / -1; }
-  .form-field label {
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--text);
-  }
-  .form-field input, .form-field select {
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 9px 12px;
-    font-size: 13px;
-    background: white;
-    color: var(--text);
-    outline: none;
-    user-select: text;
-  }
-  .form-field input:focus, .form-field select:focus {
-    border-color: var(--primary);
-    box-shadow: 0 0 0 3px var(--primary-soft);
-  }
-  .form-hint {
-    font-size: 11px;
-    color: var(--muted);
-  }
   .error-banner {
-    margin-top: 12px;
-    padding: 12px 14px;
-    border-radius: 10px;
-    background: var(--red-soft);
-    border: 1px solid rgba(239, 68, 68, 0.3);
-    color: #b91c1c;
-    font-size: 12.5px;
-    line-height: 1.5;
-    user-select: text;
+    margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+    background: var(--red-soft); border: 1px solid rgba(239, 68, 68, 0.3); color: #b91c1c; font-size: 12px; user-select: text;
   }
 </style>
 </head>
 <body>
 <div class="app-shell">
-  <!-- Top Bar -->
   <div class="topbar">
     <div class="brand">
-      <div class="brand-badge">B1</div>
+      <div class="brand-badge">C2N</div>
       <div>
-        <h1>德语 B1 课程转录工作台</h1>
-        <p>免费层耳眼分离 · 三源精准对齐 · 一键领取 Markdown 发给 AI 生成 Notion 笔记</p>
+        <h1>Course2Notion</h1>
+        <p>轻量云端课程转录 · 智能场景抽帧 · 批量队列 · 多模型笔记对比与 Notion 同步</p>
       </div>
     </div>
     <div class="tabs">
-      <button class="tab-btn active" id="tabWork" onclick="switchTab('work')">✨ 新建转录</button>
-      <button class="tab-btn" id="tabHistory" onclick="switchTab('history')">📚 领取历史 MD</button>
+      <button class="tab-btn active" id="tabWork" onclick="switchTab('work')">✨ 批量工作台</button>
+      <button class="tab-btn" id="tabHistory" onclick="switchTab('history')">📚 领取 MD / 直出笔记</button>
       <button class="tab-btn" id="tabSettings" onclick="switchTab('settings')">⚙️ 设置</button>
     </div>
   </div>
@@ -1196,9 +981,9 @@ HTML_UI = r"""<!DOCTYPE html>
   <div id="viewWork">
     <div class="card">
       <div class="dropzone" id="dropzone" onclick="pickFiles()">
-        <div class="drop-icon">📥</div>
-        <div class="drop-title">把课程视频、音频或讲义拖到这里，或点击选择文件</div>
-        <div class="drop-sub">支持同时拖入多个文件（例如 1 个网课视频 + 老师 Word / PDF / PPT 课件），文件齐全后点击下方确认</div>
+        <div style="font-size:32px;">📥</div>
+        <div class="drop-title">把视频、音频或讲义资料拖到这里（支持一次拖入多节课自动排队）</div>
+        <div class="drop-sub">支持视频 + Word / PDF / PPT 组合拖入；文件齐全后可「加入队列」或直接「开始转录」</div>
         <div class="format-pills">
           <span class="pill">🎬 MP4 / MKV / MOV / WebM</span>
           <span class="pill">🎧 MP3 / M4A / WAV / FLAC</span>
@@ -1208,10 +993,10 @@ HTML_UI = r"""<!DOCTYPE html>
 
       <div class="quick-bar">
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button class="btn btn-secondary" onclick="pickFiles()">＋ 添加本地文件</button>
-          <button class="btn btn-secondary" onclick="loadICloud()">☁️ 一键加载 iCloud 课程</button>
+          <button class="btn btn-secondary" onclick="pickFiles()">＋ 添加文件</button>
+          <button class="btn btn-secondary" onclick="loadICloud()">☁️ 加载 iCloud 课程</button>
         </div>
-        <button class="btn btn-ghost hidden" id="btnClear" onclick="clearFiles()">清空列表</button>
+        <button class="btn btn-ghost hidden" id="btnClear" onclick="clearFiles()">清空待选</button>
       </div>
 
       <div class="staged-list" id="stagedList"></div>
@@ -1222,56 +1007,67 @@ HTML_UI = r"""<!DOCTYPE html>
           <label><input type="checkbox" id="chkForce" /> 强制重跑</label>
           <label><input type="checkbox" id="chkKeepTmp" /> 保留切片</label>
         </div>
-        <button class="btn btn-primary" id="btnStart" disabled onclick="startJob()">🚀 确认并开始转录</button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-secondary" id="btnEnqueue" disabled onclick="enqueueStaged()">➕ 加入批量队列</button>
+          <button class="btn btn-primary" id="btnStart" disabled onclick="startJob()">🚀 确认并开始转录</button>
+        </div>
       </div>
     </div>
 
-    <!-- Progress Card -->
-    <div class="card hidden" id="progressCard" style="margin-top:16px;">
-      <div class="progress-wrap">
-        <div class="progress-head">
-          <div class="progress-title" id="progHeadline">准备就绪</div>
-          <div class="progress-pct" id="progPct">0%</div>
+    <!-- Batch Queue Card -->
+    <div class="card hidden" id="queueCard" style="margin-top:14px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div style="font-size:14px; font-weight:700;">📋 批量转录队列 (<span id="queueCount">0</span>)</div>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-secondary btn-xs" onclick="clearFinishedQueue()">清理已完成</button>
+          <button class="btn btn-primary btn-xs" id="btnRunQueue" onclick="startJob()">▶ 运行队列</button>
         </div>
-        <div class="bar-track"><div class="bar-fill" id="progFill"></div></div>
-
-        <div class="stages-grid">
-          <div class="stage-box" id="st-doc">📄 1. 解析讲义</div>
-          <div class="stage-box" id="st-media">🎬 2. 音画处理</div>
-          <div class="stage-box" id="st-cloud">⚡ 3. 双轨识别</div>
-          <div class="stage-box" id="st-export">📦 4. 打包交付</div>
-        </div>
-
-        <div class="error-banner hidden" id="errorBanner"></div>
-        <div class="log-box" id="logBox">等待日志输出...</div>
       </div>
+      <div class="queue-list" id="queueList"></div>
     </div>
 
-    <!-- Claim Deliverables Card -->
-    <div class="card hidden" id="claimCard" style="margin-top:16px;">
-      <div class="deliver-hero">
+    <!-- Live Progress Card -->
+    <div class="card hidden" id="progressCard" style="margin-top:14px;">
+      <div class="progress-head">
+        <div class="progress-title" id="progHeadline">准备就绪</div>
+        <div class="progress-pct" id="progPct">0%</div>
+      </div>
+      <div class="bar-track"><div class="bar-fill" id="progFill"></div></div>
+      <div class="stages-grid">
+        <div class="stage-box" id="st-doc">📄 1. 解析讲义</div>
+        <div class="stage-box" id="st-media">🎬 2. 智能抽帧</div>
+        <div class="stage-box" id="st-cloud">⚡ 3. 双轨识别</div>
+        <div class="stage-box" id="st-export">📦 4. 打包交付</div>
+      </div>
+      <div class="error-banner hidden" id="errorBanner"></div>
+      <div class="log-box" id="logBox">等待日志...</div>
+    </div>
+
+    <!-- Latest Claim Card -->
+    <div class="card hidden" id="claimCard" style="margin-top:14px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
         <div>
-          <div style="font-size:15px; font-weight:700; color:#065f46;">🎉 转录完成！直接在这里领取你的 Markdown 文件</div>
-          <div style="font-size:12px; color:#047857; margin-top:2px;" id="claimDirLabel"></div>
+          <div style="font-size:15px; font-weight:700; color:#065f46;">🎉 最新完成交付包</div>
+          <div style="font-size:11.5px; color:var(--muted);" id="claimDirLabel"></div>
         </div>
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button class="btn btn-success" id="btnCopyPrompt">📋 复制 AI 提示词</button>
-          <button class="btn btn-secondary" id="btnOpenFinder">📂 在访达中打开</button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-success btn-xs" id="btnCopyPrompt">📋 复制 AI 提示词</button>
+          <button class="btn btn-secondary btn-xs" id="btnOpenFinder">📂 访达打开</button>
         </div>
       </div>
       <div class="deliver-grid" id="deliverGrid"></div>
     </div>
   </div>
 
-  <!-- HISTORY TAB -->
+  <!-- HISTORY + MULTI-MODEL NOTE SYNTHESIS TAB -->
   <div id="viewHistory" class="hidden">
     <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
         <div>
-          <div style="font-size:15px; font-weight:700;">📚 已完成的课程交付包</div>
-          <div style="font-size:12px; color:var(--muted); margin-top:2px;">随时一键复制提示词与合并包，直接发给你的 AI 助手生成 Notion 笔记</div>
+          <div style="font-size:15px; font-weight:700;">📚 历史交付包 · 一键直出笔记 / 多模型对比 / 同步 Notion</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;">可直接复制 MD 发给你的 AI，也可勾选 1 个或多个云端模型一键生成并对比笔记，满意后一键推送到 Notion</div>
         </div>
-        <button class="btn btn-secondary" onclick="refreshHistory()">🔄 刷新</button>
+        <button class="btn btn-secondary btn-xs" onclick="refreshHistory()">🔄 刷新</button>
       </div>
       <div id="historyContainer" style="display:flex; flex-direction:column; gap:14px;"></div>
     </div>
@@ -1280,73 +1076,117 @@ HTML_UI = r"""<!DOCTYPE html>
   <!-- SETTINGS TAB -->
   <div id="viewSettings" class="hidden">
     <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
         <div>
-          <div style="font-size:15px; font-weight:700;">⚙️ API 密钥与参数设置</div>
-          <div style="font-size:12px; color:var(--muted); margin-top:2px;" id="settingsEnvPath">配置保存位置：~/.config/course2notion-b1/.env（仅本机权限 600）</div>
+          <div style="font-size:15px; font-weight:700;">⚙️ 云端 API 密钥与参数设置</div>
+          <div style="font-size:11.5px; color:var(--muted);" id="settingsEnvPath"></div>
         </div>
         <button class="btn btn-primary" onclick="saveSettings()">💾 保存设置</button>
       </div>
 
       <div class="form-grid">
+        <div class="form-section-title">1. 专职耳朵（多语种语音听写 ASR）</div>
         <div class="form-field">
-          <label>专职耳朵 ASR 引擎</label>
+          <label>ASR 引擎</label>
           <select id="setEarProvider">
-            <option value="assemblyai">AssemblyAI（默认，中德英混说极准）</option>
+            <option value="assemblyai">AssemblyAI（默认，中德英句内混说极准）</option>
             <option value="deepgram">Deepgram Nova-3（备选）</option>
           </select>
         </div>
         <div class="form-field">
           <label>AssemblyAI Speech Models</label>
-          <input type="text" id="setAaiModels" placeholder="assemblyai-stt-3-7,universal-2" />
+          <input type="text" id="setAaiModels" />
         </div>
-
         <div class="form-field full">
-          <label>AssemblyAI API Key（专职耳朵，免费额度）</label>
-          <input type="password" id="setAaiKey" placeholder="填入你的 AssemblyAI API Key" />
-          <span class="form-hint">获取地址：https://www.assemblyai.com/</span>
+          <label>AssemblyAI API Key</label>
+          <input type="password" class="secret-input" id="setAaiKey" placeholder="填入 AssemblyAI 免费 API Key" />
         </div>
-
         <div class="form-field full">
-          <label>Deepgram API Key（可选备选耳朵）</label>
-          <input type="password" id="setDgKey" placeholder="仅在切换为 Deepgram 时需要" />
-          <span class="form-hint">获取地址：https://console.deepgram.com/</span>
+          <label>Deepgram API Key（可选备选）</label>
+          <input type="password" class="secret-input" id="setDgKey" placeholder="切换 Deepgram 时填写" />
         </div>
 
+        <div class="form-section-title">2. 专职眼睛（纯画面视觉识别 + 智能场景抽帧）</div>
         <div class="form-field full">
-          <label>Gemini API Key（专职眼睛，Google AI Studio 免费层即可）</label>
-          <input type="password" id="setGeminiKey" placeholder="填入你的 Google AI Studio API Key" />
-          <span class="form-hint">获取地址：https://aistudio.google.com/apikey</span>
+          <label>Gemini API Key（Google AI Studio 免费层即可）</label>
+          <input type="password" class="secret-input" id="setGeminiKey" placeholder="填入 Gemini API Key" />
         </div>
-
         <div class="form-field full">
-          <label>Gemini 眼睛免费模型池（按顺序自动秒切降级）</label>
-          <input type="text" id="setGeminiModels" placeholder="gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen" />
+          <label>Gemini 免费模型池（拥堵/限流自动秒切）</label>
+          <input type="text" id="setGeminiModels" />
         </div>
-
         <div class="form-field">
-          <label>眼睛抽帧率 (EYE_FPS)</label>
-          <input type="text" id="setEyeFps" placeholder="0.25" />
-          <span class="form-hint">默认 0.25 = 每 4 秒 1 帧</span>
+          <label style="display:flex; align-items:center; gap:6px; cursor:pointer; margin-top:4px;">
+            <input type="checkbox" id="setSceneDetect" /> 开启智能场景变化抽帧（推荐，提速 3-5 倍）
+          </label>
+          <span class="form-hint">自动过滤静止 PPT 帧，仅在翻页/板书变化时抽帧，保留真实时间戳</span>
         </div>
-
+        <div class="form-field">
+          <label>场景变化阈值 (0.015 ~ 0.08，越小越灵敏)</label>
+          <input type="text" id="setSceneTh" placeholder="0.025" />
+        </div>
+        <div class="form-field">
+          <label>关闭场景抽帧时的固定抽帧率 (EYE_FPS)</label>
+          <input type="text" id="setEyeFps" placeholder="0.25" />
+        </div>
         <div class="form-field">
           <label>长视频切片时长（分钟）</label>
           <input type="text" id="setChunkMin" placeholder="30" />
         </div>
 
+        <div class="form-section-title">3. 可选：多模型直出笔记与对比（按需填写）</div>
         <div class="form-field">
-          <label>合并包切分阈值（字数）</label>
+          <label>DeepSeek API Key</label>
+          <input type="password" class="secret-input" id="setDeepseekKey" placeholder="支持 deepseek-chat / deepseek-reasoner" />
+        </div>
+        <div class="form-field">
+          <label>OpenAI API Key</label>
+          <input type="password" class="secret-input" id="setOpenaiKey" placeholder="sk-..." />
+        </div>
+        <div class="form-field">
+          <label>OpenAI Base URL</label>
+          <input type="text" id="setOpenaiBase" placeholder="https://api.openai.com/v1" />
+        </div>
+        <div class="form-field">
+          <label>OpenAI 模型名</label>
+          <input type="text" id="setOpenaiModel" placeholder="gpt-4.1" />
+        </div>
+        <div class="form-field">
+          <label>自定义 OpenAI 兼容 API Base URL（OpenRouter / Qwen / Kimi）</label>
+          <input type="text" id="setCustomBase" placeholder="https://openrouter.ai/api/v1" />
+        </div>
+        <div class="form-field">
+          <label>自定义兼容 API Key</label>
+          <input type="password" class="secret-input" id="setCustomKey" />
+        </div>
+        <div class="form-field">
+          <label>自定义兼容模型名</label>
+          <input type="text" id="setCustomModel" placeholder="anthropic/claude-sonnet-4" />
+        </div>
+        <div class="form-field">
+          <label>合并包切分字数阈值</label>
           <input type="text" id="setMaxChars" placeholder="24000" />
         </div>
 
+        <div class="form-section-title">4. 可选：Notion API 一键同步</div>
         <div class="form-field">
-          <label>自定义输出目录（留空用默认路径）</label>
-          <input type="text" id="setOutputDir" placeholder="~/Documents/course2notion-b1/output" />
+          <label>Notion Integration Token (NOTION_API_KEY)</label>
+          <input type="password" class="secret-input" id="setNotionKey" placeholder="ntn_... 或 secret_..." />
+        </div>
+        <div class="form-field">
+          <label>目标 Notion 页面或数据库 ID / 链接</label>
+          <input type="text" id="setNotionParent" placeholder="粘贴 Notion 页面链接或 32 位 ID" />
+        </div>
+        <div class="form-field full">
+          <label>输出目录（点击右侧按钮用图形化窗口选择）</label>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="text" id="setOutputDir" style="flex:1;" readonly placeholder="~/Documents/course2notion-b1/output" />
+            <button type="button" class="btn btn-secondary" onclick="pickOutputDir()">📂 选择文件夹</button>
+          </div>
         </div>
       </div>
 
-      <div style="margin-top:14px; display:flex; align-items:center; justify-content:space-between;">
+      <div style="margin-top:14px; display:flex; justify-content:space-between; align-items:center;">
         <label style="font-size:12px; color:var(--muted); display:inline-flex; align-items:center; gap:6px; cursor:pointer;">
           <input type="checkbox" onchange="toggleKeyVisibility(this.checked)" /> 显示明文 API Key
         </label>
@@ -1356,11 +1196,11 @@ HTML_UI = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<!-- Preview Modal -->
+<!-- Preview / Multi-Model Compare Modal -->
 <div class="modal-bg" id="previewModal" onclick="if(event.target===this) closePreview()">
   <div class="modal-box">
     <div class="modal-head">
-      <strong id="previewTitle">文件预览</strong>
+      <strong id="previewTitle">预览</strong>
       <button class="btn btn-secondary btn-xs" onclick="closePreview()">关闭</button>
     </div>
     <div class="modal-body" id="previewBody"></div>
@@ -1371,30 +1211,317 @@ HTML_UI = r"""<!DOCTYPE html>
 
 <script>
   let pollTimer = null;
+  let cachedLLMTargets = [];
 
   function showToast(msg) {
     const el = document.getElementById('toast');
     el.textContent = msg;
     el.classList.add('show');
-    setTimeout(() => el.classList.remove('show'), 2400);
+    setTimeout(() => el.classList.remove('show'), 2800);
+  }
+
+  function esc(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function escJs(s) {
+    return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
   }
 
   function switchTab(tab) {
-    document.getElementById('tabWork').classList.toggle('active', tab === 'work');
-    document.getElementById('tabHistory').classList.toggle('active', tab === 'history');
-    document.getElementById('tabSettings').classList.toggle('active', tab === 'settings');
-    document.getElementById('viewWork').classList.toggle('hidden', tab !== 'work');
-    document.getElementById('viewHistory').classList.toggle('hidden', tab !== 'history');
-    document.getElementById('viewSettings').classList.toggle('hidden', tab !== 'settings');
+    ['work', 'history', 'settings'].forEach(t => {
+      document.getElementById('tab' + t[0].toUpperCase() + t.slice(1)).classList.toggle('active', t === tab);
+      document.getElementById('view' + t[0].toUpperCase() + t.slice(1)).classList.toggle('hidden', t !== tab);
+    });
     if (tab === 'history') refreshHistory();
     if (tab === 'settings') loadSettings();
   }
 
   function toggleKeyVisibility(show) {
-    ['setAaiKey', 'setDgKey', 'setGeminiKey'].forEach(id => {
-      document.getElementById(id).type = show ? 'text' : 'password';
+    document.querySelectorAll('.secret-input').forEach(el => { el.type = show ? 'text' : 'password'; });
+  }
+
+  function renderStaged(files) {
+    const list = document.getElementById('stagedList');
+    const btnClear = document.getElementById('btnClear');
+    const btnStart = document.getElementById('btnStart');
+    const btnEnq = document.getElementById('btnEnqueue');
+    const summary = document.getElementById('readySummary');
+
+    list.innerHTML = '';
+    if (!files || !files.length) {
+      btnClear.classList.add('hidden');
+      btnEnq.disabled = true;
+      btnStart.disabled = (document.getElementById('queueList').children.length === 0);
+      summary.textContent = '等待添加素材...';
+      return;
+    }
+    btnClear.classList.remove('hidden');
+    btnEnq.disabled = false;
+    btnStart.disabled = false;
+
+    let v = 0, a = 0, d = 0;
+    files.forEach(f => {
+      if (f.kind === 'video') v++; else if (f.kind === 'audio') a++; else d++;
+      const tag = f.kind === 'video' ? '🎬 视频' : (f.kind === 'audio' ? '🎧 音频' : '📄 讲义');
+      const cls = f.kind === 'video' ? 'kind-video' : (f.kind === 'audio' ? 'kind-audio' : 'kind-doc');
+      const row = document.createElement('div');
+      row.className = 'file-row';
+      row.innerHTML = `
+        <div class="file-left">
+          <span class="kind-tag ${cls}">${tag}</span>
+          <span class="file-name" title="${esc(f.path)}">${esc(f.name)}</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span class="file-meta">${f.ext.toUpperCase()} · ${f.size_human}</span>
+          <button class="btn btn-ghost btn-xs" onclick="removeFile('${escJs(f.path)}')">✕</button>
+        </div>
+      `;
+      list.appendChild(row);
+    });
+    const parts = [];
+    if (v) parts.push(`${v} 个视频`);
+    if (a) parts.push(`${a} 个音频`);
+    if (d) parts.push(`${d} 份讲义`);
+    summary.textContent = `✅ 已选：${parts.join(' + ')}`;
+  }
+
+  function renderQueue(queue) {
+    const card = document.getElementById('queueCard');
+    const list = document.getElementById('queueList');
+    document.getElementById('queueCount').textContent = queue.length;
+    if (!queue.length) {
+      card.classList.add('hidden');
+      return;
+    }
+    card.classList.remove('hidden');
+    list.innerHTML = '';
+    const map = { pending: ['⏳ 排队中', 'q-pending'], running: ['🔄 处理中', 'q-running'], done: ['✅ 已完成', 'q-done'], error: ['❌ 失败', 'q-error'] };
+    queue.forEach(q => {
+      const [label, cls] = map[q.status] || ['未知', 'q-pending'];
+      const row = document.createElement('div');
+      row.className = 'queue-row';
+      row.innerHTML = `
+        <div class="file-left">
+          <span class="kind-tag ${cls}">${label}${q.status === 'running' ? ' ' + q.progress + '%' : ''}</span>
+          <span class="file-name">${esc(q.title)}</span>
+          <span class="file-meta">${q.doc_paths.length ? '+ ' + q.doc_paths.length + ' 份讲义' : ''}</span>
+        </div>
+        <div style="display:flex; gap:6px;">
+          ${q.output_dir ? `<button class="btn btn-secondary btn-xs" onclick="window.pywebview.api.open_in_finder('${escJs(q.output_dir)}')">📂 打开</button>` : ''}
+          ${q.status !== 'running' ? `<button class="btn btn-ghost btn-xs" onclick="removeQueueItem('${q.id}')">✕</button>` : ''}
+        </div>
+      `;
+      list.appendChild(row);
     });
   }
+
+  async function pickFiles() {
+    const res = await window.pywebview.api.pick_files();
+    renderStaged(res.files);
+    if (res.added) showToast(`已添加 ${res.added} 个文件`);
+  }
+  async function loadICloud() {
+    showToast('正在定位 iCloud 课程...');
+    const res = await window.pywebview.api.load_icloud_course();
+    renderStaged(res.files);
+    showToast(res.ok ? res.message : ('定位失败：' + res.error));
+  }
+  async function removeFile(p) { renderStaged(await window.pywebview.api.remove_file(p)); }
+  async function clearFiles() { renderStaged(await window.pywebview.api.clear_files()); }
+
+  async function enqueueStaged() {
+    const res = await window.pywebview.api.enqueue_staged(
+      document.getElementById('chkForce').checked,
+      document.getElementById('chkKeepTmp').checked
+    );
+    if (!res.ok) return showToast('❌ ' + res.error);
+    renderStaged([]);
+    renderQueue(res.queue);
+    document.getElementById('btnStart').disabled = false;
+    showToast(`➕ 已加入 ${res.added} 个课程到批量队列`);
+  }
+  async function removeQueueItem(id) { renderQueue(await window.pywebview.api.remove_queue_item(id)); }
+  async function clearFinishedQueue() { renderQueue(await window.pywebview.api.clear_finished_queue()); }
+
+  async function startJob() {
+    const res = await window.pywebview.api.start_job(
+      document.getElementById('chkForce').checked,
+      document.getElementById('chkKeepTmp').checked
+    );
+    if (!res.ok) return showToast('❌ ' + res.error);
+    renderStaged(await window.pywebview.api.get_staged_files());
+    document.getElementById('progressCard').classList.remove('hidden');
+    document.getElementById('errorBanner').classList.add('hidden');
+    if (!pollTimer) pollTimer = setInterval(pollJob, 700);
+    pollJob();
+  }
+
+  async function pollJob() {
+    const job = await window.pywebview.api.get_job_status();
+    renderQueue(job.queue || []);
+    document.getElementById('progHeadline').textContent = job.headline;
+    document.getElementById('progPct').textContent = `${job.progress}%`;
+    document.getElementById('progFill').style.width = `${job.progress}%`;
+    ['doc', 'media', 'cloud', 'export'].forEach(k => {
+      const el = document.getElementById('st-' + k);
+      el.classList.remove('running', 'done');
+      if (job.stages[k] === 'running') el.classList.add('running');
+      if (job.stages[k] === 'done') el.classList.add('done');
+    });
+    const logBox = document.getElementById('logBox');
+    logBox.textContent = (job.logs || []).join('\n') || '等待日志...';
+    logBox.scrollTop = logBox.scrollHeight;
+
+    if (job.deliverables && job.deliverables.length && job.output_dir) {
+      renderClaim(job.output_dir, job.deliverables);
+    }
+    if (job.error) {
+      const eb = document.getElementById('errorBanner');
+      eb.textContent = '❌ ' + job.error;
+      eb.classList.remove('hidden');
+    }
+    if (!job.queue_running && job.status !== 'running') {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function renderClaim(outDir, items) {
+    document.getElementById('claimCard').classList.remove('hidden');
+    document.getElementById('claimDirLabel').textContent = outDir;
+    document.getElementById('btnOpenFinder').onclick = () => window.pywebview.api.open_in_finder(outDir);
+    const promptItem = items.find(i => i.rel === '03_chatgpt_prompt.md');
+    document.getElementById('btnCopyPrompt').onclick = () => { if (promptItem) copyFile(promptItem.path); };
+    const grid = document.getElementById('deliverGrid');
+    grid.innerHTML = items.map(item => `
+      <div class="md-card">
+        <div>
+          <div class="md-title">${esc(item.rel)}</div>
+          <div class="md-desc">${esc(item.desc)} · ${item.chars.toLocaleString()} 字</div>
+        </div>
+        <div class="md-actions">
+          <button class="btn btn-primary btn-xs" onclick="copyFile('${escJs(item.path)}')">📋 复制</button>
+          <button class="btn btn-secondary btn-xs" onclick="previewFile('${escJs(item.path)}')">👁️ 预览</button>
+          <button class="btn btn-secondary btn-xs" onclick="syncNotion('${escJs(item.path)}', '${escJs(item.name)}')">📤 Notion</button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  async function refreshHistory() {
+    cachedLLMTargets = await window.pywebview.api.get_llm_targets();
+    const entries = await window.pywebview.api.list_history();
+    const box = document.getElementById('historyContainer');
+    if (!entries.length) {
+      box.innerHTML = '<div style="color:var(--muted); font-size:13px; padding:12px 0;">暂无已完成的转录记录。</div>';
+      return;
+    }
+    box.innerHTML = entries.map((entry, idx) => {
+      const llmChips = cachedLLMTargets.map(t => `
+        <label class="llm-chip ${t.configured ? '' : 'disabled'}" title="${t.configured ? '已配置 Key' : '请先在 ⚙️ 设置中配置对应 API Key'}">
+          <input type="checkbox" class="llm-chk-${idx}" value="${esc(t.id)}" ${t.configured ? '' : 'disabled'} />
+          <span>${esc(t.label)}</span>
+        </label>
+      `).join('');
+
+      const cards = entry.deliverables.map(item => `
+        <div class="md-card" style="background:#f8fafc;">
+          <div>
+            <div class="md-title">${esc(item.rel)}</div>
+            <div class="md-desc">${esc(item.desc)} · ${item.chars.toLocaleString()} 字</div>
+          </div>
+          <div class="md-actions">
+            <button class="btn btn-primary btn-xs" onclick="copyFile('${escJs(item.path)}')">📋 复制</button>
+            <button class="btn btn-secondary btn-xs" onclick="previewFile('${escJs(item.path)}')">👁️ 预览</button>
+            <button class="btn btn-secondary btn-xs" onclick="openFile('${escJs(item.path)}')">↗️ 打开</button>
+            <button class="btn btn-secondary btn-xs" onclick="syncNotion('${escJs(item.path)}', '${escJs(entry.name)}')">📤 同步 Notion</button>
+          </div>
+        </div>
+      `).join('');
+
+      return `
+        <div style="border:1px solid var(--border); border-radius:13px; padding:14px; background:white;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+            <div>
+              <div style="font-size:14.5px; font-weight:700;">📁 ${esc(entry.name)}</div>
+              <div style="font-size:12px; color:var(--muted);">${entry.duration ? '时长 ' + entry.duration + ' · ' : ''}合计 ${(entry.merged_chars || 0).toLocaleString()} 字 · ${entry.completed_at || ''}</div>
+            </div>
+            <button class="btn btn-secondary btn-xs" onclick="window.pywebview.api.open_in_finder('${escJs(entry.path)}')">📂 访达打开</button>
+          </div>
+          <div class="deliver-grid">${cards}</div>
+          <div class="llm-panel">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+              <strong style="font-size:12.5px;">✨ 可选：云端多模型一键直出 Notion 笔记（勾选多个自动并排对比）</strong>
+              <button class="btn btn-primary btn-xs" id="btnGen-${idx}" onclick="runMultiModel(${idx}, '${escJs(entry.path)}', '${escJs(entry.name)}')">⚡ 一键生成 / 对比</button>
+            </div>
+            <div class="llm-checks">${llmChips}</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  async function runMultiModel(idx, outDir, lessonTitle) {
+    const selected = Array.from(document.querySelectorAll(`.llm-chk-${idx}:checked`)).map(el => el.value);
+    if (!selected.length) return showToast('请先勾选至少 1 个已配置 Key 的模型');
+    const btn = document.getElementById(`btnGen-${idx}`);
+    btn.disabled = true;
+    btn.textContent = '⏳ 云端并行生成中...';
+    showToast(`正在调用 ${selected.length} 个模型生成笔记，请稍候...`);
+
+    const res = await window.pywebview.api.generate_notes_compare(outDir, selected);
+    btn.disabled = false;
+    btn.textContent = '⚡ 一键生成 / 对比';
+    if (!res.ok) return showToast('❌ 生成失败：' + res.error);
+
+    showCompareModal(lessonTitle, res.results);
+    refreshHistory();
+  }
+
+  function showCompareModal(title, results) {
+    document.getElementById('previewTitle').textContent = `✨ 多模型笔记对比：${title}`;
+    const cols = results.map(r => {
+      if (!r.ok) {
+        return `<div class="compare-col"><div class="compare-col-head"><strong>${esc(r.target_id)}</strong><span style="color:var(--red);font-size:11px;">失败</span></div><div class="compare-col-body" style="color:#b91c1c;">❌ ${esc(r.error)}</div></div>`;
+      }
+      return `
+        <div class="compare-col">
+          <div class="compare-col-head">
+            <div><strong style="font-size:12.5px;">${esc(r.provider)} / ${esc(r.model)}</strong><div style="font-size:11px;color:var(--muted);">${r.chars.toLocaleString()} 字</div></div>
+            <div style="display:flex;gap:5px;">
+              <button class="btn btn-primary btn-xs" onclick="copyFile('${escJs(r.path)}')">📋 复制</button>
+              <button class="btn btn-success btn-xs" onclick="syncNotion('${escJs(r.path)}', '${escJs(title)}')">📤 Notion</button>
+            </div>
+          </div>
+          <div class="compare-col-body">${esc(r.content)}</div>
+        </div>
+      `;
+    }).join('');
+    document.getElementById('previewBody').innerHTML = `<div class="compare-grid">${cols}</div>`;
+    document.getElementById('previewModal').classList.add('open');
+  }
+
+  async function syncNotion(mdPath, title) {
+    showToast('📤 正在同步到 Notion...');
+    const res = await window.pywebview.api.sync_to_notion(mdPath, title);
+    if (!res.ok) return showToast('❌ Notion 同步失败：' + res.error);
+    showToast(`✅ 已同步到 Notion（${res.blocks_count} 个区块）！正在打开页面...`);
+    if (res.url) window.pywebview.api.open_url(res.url);
+  }
+
+  async function copyFile(path) {
+    const res = await window.pywebview.api.copy_file_content(path);
+    showToast(res.ok ? `✅ 已复制 ${res.name}（${res.chars.toLocaleString()} 字）` : ('❌ ' + res.error));
+  }
+  async function previewFile(path) {
+    const res = await window.pywebview.api.read_file_preview(path);
+    if (!res.ok) return showToast('❌ ' + res.error);
+    document.getElementById('previewTitle').textContent = `${res.name}（${res.chars.toLocaleString()} 字）`;
+    document.getElementById('previewBody').innerHTML = `<pre style="font-family:ui-monospace,Menlo,monospace;font-size:12px;line-height:1.6;white-space:pre-wrap;user-select:text;">${esc(res.content)}</pre>`;
+    document.getElementById('previewModal').classList.add('open');
+  }
+  function closePreview() { document.getElementById('previewModal').classList.remove('open'); }
+  function openFile(path) { window.pywebview.api.open_file_default(path); }
 
   async function loadSettings() {
     const s = await window.pywebview.api.get_settings();
@@ -1404,11 +1531,30 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('setDgKey').value = s.deepgram_api_key || '';
     document.getElementById('setGeminiKey').value = s.gemini_api_key || '';
     document.getElementById('setGeminiModels').value = s.gemini_eye_models || '';
+    document.getElementById('setSceneDetect').checked = !!s.scene_detect;
+    document.getElementById('setSceneTh').value = s.scene_threshold || '0.025';
     document.getElementById('setEyeFps').value = s.eye_fps || '0.25';
     document.getElementById('setChunkMin').value = s.chunk_minutes || '30';
     document.getElementById('setMaxChars').value = s.max_merged_chars || '24000';
+    document.getElementById('setDeepseekKey').value = s.deepseek_api_key || '';
+    document.getElementById('setOpenaiKey').value = s.openai_api_key || '';
+    document.getElementById('setOpenaiBase').value = s.openai_base_url || 'https://api.openai.com/v1';
+    document.getElementById('setOpenaiModel').value = s.openai_model || 'gpt-4.1';
+    document.getElementById('setCustomBase').value = s.custom_llm_base_url || '';
+    document.getElementById('setCustomKey').value = s.custom_llm_api_key || '';
+    document.getElementById('setCustomModel').value = s.custom_llm_model || '';
+    document.getElementById('setNotionKey').value = s.notion_api_key || '';
+    document.getElementById('setNotionParent').value = s.notion_parent_page_id || '';
     document.getElementById('setOutputDir').value = s.output_dir || '';
     document.getElementById('settingsEnvPath').textContent = '配置保存位置：' + (s.env_path || '');
+  }
+
+  async function pickOutputDir() {
+    const res = await window.pywebview.api.pick_output_dir();
+    if (res.ok && res.path) {
+      document.getElementById('setOutputDir').value = res.path;
+      showToast('📂 已选择输出目录：' + res.path);
+    }
   }
 
   async function saveSettings() {
@@ -1419,253 +1565,38 @@ HTML_UI = r"""<!DOCTYPE html>
       deepgram_api_key: document.getElementById('setDgKey').value,
       gemini_api_key: document.getElementById('setGeminiKey').value,
       gemini_eye_models: document.getElementById('setGeminiModels').value,
+      scene_detect: document.getElementById('setSceneDetect').checked,
+      scene_threshold: document.getElementById('setSceneTh').value,
       eye_fps: document.getElementById('setEyeFps').value,
       chunk_minutes: document.getElementById('setChunkMin').value,
       max_merged_chars: document.getElementById('setMaxChars').value,
+      deepseek_api_key: document.getElementById('setDeepseekKey').value,
+      openai_api_key: document.getElementById('setOpenaiKey').value,
+      openai_base_url: document.getElementById('setOpenaiBase').value,
+      openai_model: document.getElementById('setOpenaiModel').value,
+      custom_llm_base_url: document.getElementById('setCustomBase').value,
+      custom_llm_api_key: document.getElementById('setCustomKey').value,
+      custom_llm_model: document.getElementById('setCustomModel').value,
+      notion_api_key: document.getElementById('setNotionKey').value,
+      notion_parent_page_id: document.getElementById('setNotionParent').value,
       output_dir: document.getElementById('setOutputDir').value,
     });
-    if (res.ok) {
-      showToast('✅ 设置已保存！');
-    } else {
-      showToast('❌ 保存失败：' + res.error);
-    }
+    showToast(res.ok ? '✅ 设置已安全保存！' : ('❌ 保存失败：' + res.error));
   }
 
-  function renderStaged(files) {
-    const list = document.getElementById('stagedList');
-    const btnClear = document.getElementById('btnClear');
-    const btnStart = document.getElementById('btnStart');
-    const summary = document.getElementById('readySummary');
-
-    list.innerHTML = '';
-    if (!files || files.length === 0) {
-      btnClear.classList.add('hidden');
-      btnStart.disabled = true;
-      summary.textContent = '等待添加素材...';
-      return;
-    }
-
-    btnClear.classList.remove('hidden');
-    btnStart.disabled = false;
-
-    let vCount = 0, aCount = 0, dCount = 0;
-    files.forEach(f => {
-      if (f.kind === 'video') vCount++;
-      else if (f.kind === 'audio') aCount++;
-      else dCount++;
-
-      const kindLabel = f.kind === 'video' ? '🎬 视频' : (f.kind === 'audio' ? '🎧 音频' : '📄 讲义');
-      const kindCls = f.kind === 'video' ? 'kind-video' : (f.kind === 'audio' ? 'kind-audio' : 'kind-doc');
-
-      const row = document.createElement('div');
-      row.className = 'file-row';
-      row.innerHTML = `
-        <div class="file-left">
-          <span class="kind-tag ${kindCls}">${kindLabel}</span>
-          <span class="file-name" title="${f.path}">${f.name}</span>
-        </div>
-        <div style="display:flex; align-items:center; gap:10px;">
-          <span class="file-meta">${f.ext.toUpperCase()} · ${f.size_human}</span>
-          <button class="btn btn-ghost btn-xs" onclick="removeFile('${f.path.replace(/'/g, "\\'")}')">✕</button>
-        </div>
-      `;
-      list.appendChild(row);
-    });
-
-    const parts = [];
-    if (vCount) parts.push(`${vCount} 个视频`);
-    if (aCount) parts.push(`${aCount} 个音频`);
-    if (dCount) parts.push(`${dCount} 份讲义`);
-    summary.textContent = `✅ 已就绪：${parts.join(' + ')}`;
-  }
-
-  async function pickFiles() {
-    const res = await window.pywebview.api.pick_files();
-    renderStaged(res.files);
-    if (res.added > 0) showToast(`已添加 ${res.added} 个文件`);
-  }
-
-  async function loadICloud() {
-    showToast('正在定位 iCloud 课程文件...');
-    const res = await window.pywebview.api.load_icloud_course();
-    renderStaged(res.files);
-    if (res.ok) showToast(res.message);
-    else showToast('定位失败：' + res.error);
-  }
-
-  async function removeFile(path) {
-    const files = await window.pywebview.api.remove_file(path);
-    renderStaged(files);
-  }
-
-  async function clearFiles() {
-    const files = await window.pywebview.api.clear_files();
-    renderStaged(files);
-  }
-
-  async function startJob() {
-    const force = document.getElementById('chkForce').checked;
-    const keepTmp = document.getElementById('chkKeepTmp').checked;
-    const res = await window.pywebview.api.start_job(force, keepTmp);
-    if (!res.ok) {
-      showToast('❌ ' + res.error);
-      return;
-    }
-    document.getElementById('btnStart').disabled = true;
-    document.getElementById('progressCard').classList.remove('hidden');
-    document.getElementById('claimCard').classList.add('hidden');
-    document.getElementById('errorBanner').classList.add('hidden');
-    if (pollTimer) clearInterval(pollTimer);
-    pollTimer = setInterval(pollJob, 600);
-    pollJob();
-  }
-
-  async function pollJob() {
-    const job = await window.pywebview.api.get_job_status();
-    document.getElementById('progHeadline').textContent = job.headline;
-    document.getElementById('progPct').textContent = `${job.progress}%`;
-    document.getElementById('progFill').style.width = `${job.progress}%`;
-
-    ['doc', 'media', 'cloud', 'export'].forEach(k => {
-      const el = document.getElementById('st-' + k);
-      el.classList.remove('running', 'done');
-      if (job.stages[k] === 'running') el.classList.add('running');
-      if (job.stages[k] === 'done') el.classList.add('done');
-    });
-
-    const logBox = document.getElementById('logBox');
-    logBox.textContent = (job.logs && job.logs.length) ? job.logs.join('\n') : '等待日志...';
-    logBox.scrollTop = logBox.scrollHeight;
-
-    if (job.status === 'done') {
-      clearInterval(pollTimer);
-      pollTimer = null;
-      document.getElementById('btnStart').disabled = false;
-      renderDeliverables(job.output_dir, job.deliverables);
-      showToast('🎉 转录完成，快领取 MD 文件吧！');
-    } else if (job.status === 'error') {
-      clearInterval(pollTimer);
-      pollTimer = null;
-      document.getElementById('btnStart').disabled = false;
-      const eb = document.getElementById('errorBanner');
-      eb.textContent = '❌ ' + job.error;
-      eb.classList.remove('hidden');
-    }
-  }
-
-  function renderDeliverables(outDir, items) {
-    document.getElementById('claimCard').classList.remove('hidden');
-    document.getElementById('claimDirLabel').textContent = outDir;
-    document.getElementById('btnOpenFinder').onclick = () => window.pywebview.api.open_in_finder(outDir);
-
-    const promptItem = items.find(i => i.rel === '03_chatgpt_prompt.md');
-    document.getElementById('btnCopyPrompt').onclick = () => {
-      if (promptItem) copyFile(promptItem.path);
-    };
-
-    const grid = document.getElementById('deliverGrid');
-    grid.innerHTML = '';
-    items.forEach(item => {
-      const card = document.createElement('div');
-      card.className = 'md-card';
-      const escPath = item.path.replace(/'/g, "\\'");
-      card.innerHTML = `
-        <div class="md-card-top">
-          <div>
-            <div class="md-title">${item.rel}</div>
-            <div class="md-desc">${item.desc} · ${item.chars.toLocaleString()} 字</div>
-          </div>
-        </div>
-        <div class="md-actions">
-          <button class="btn btn-primary btn-xs" onclick="copyFile('${escPath}')">📋 复制全文</button>
-          <button class="btn btn-secondary btn-xs" onclick="previewFile('${escPath}')">👁️ 预览</button>
-          <button class="btn btn-secondary btn-xs" onclick="openFile('${escPath}')">↗️ 打开</button>
-        </div>
-      `;
-      grid.appendChild(card);
-    });
-  }
-
-  async function refreshHistory() {
-    const entries = await window.pywebview.api.list_history();
-    const box = document.getElementById('historyContainer');
-    box.innerHTML = '';
-    if (!entries.length) {
-      box.innerHTML = '<div style="color:var(--muted); font-size:13px; padding:16px 0;">暂无已完成的转录记录。</div>';
-      return;
-    }
-    entries.forEach(entry => {
-      const wrap = document.createElement('div');
-      wrap.style.cssText = 'border:1px solid var(--border); border-radius:12px; padding:14px; background:white;';
-      const escDir = entry.path.replace(/'/g, "\\'");
-      let cardsHtml = '';
-      entry.deliverables.forEach(item => {
-        const escP = item.path.replace(/'/g, "\\'");
-        cardsHtml += `
-          <div class="md-card" style="background:#f8fafc;">
-            <div>
-              <div class="md-title">${item.rel}</div>
-              <div class="md-desc">${item.desc} · ${item.chars.toLocaleString()} 字</div>
-            </div>
-            <div class="md-actions">
-              <button class="btn btn-primary btn-xs" onclick="copyFile('${escP}')">📋 复制</button>
-              <button class="btn btn-secondary btn-xs" onclick="previewFile('${escP}')">👁️ 预览</button>
-              <button class="btn btn-secondary btn-xs" onclick="openFile('${escP}')">↗️ 打开</button>
-            </div>
-          </div>
-        `;
-      });
-      wrap.innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap;">
-          <div>
-            <div style="font-size:14.5px; font-weight:700;">📁 ${entry.name}</div>
-            <div style="font-size:12px; color:var(--muted);">${entry.duration ? '时长 ' + entry.duration + ' · ' : ''}合计 ${(entry.merged_chars || 0).toLocaleString()} 字 · ${entry.completed_at || ''}</div>
-          </div>
-          <button class="btn btn-secondary btn-xs" onclick="window.pywebview.api.open_in_finder('${escDir}')">📂 打开文件夹</button>
-        </div>
-        <div class="deliver-grid">${cardsHtml}</div>
-      `;
-      box.appendChild(wrap);
-    });
-  }
-
-  async function copyFile(path) {
-    const res = await window.pywebview.api.copy_file_content(path);
-    if (res.ok) showToast(`✅ 已复制 ${res.name}（${res.chars.toLocaleString()} 字）到剪贴板`);
-    else showToast('❌ ' + res.error);
-  }
-
-  async function previewFile(path) {
-    const res = await window.pywebview.api.read_file_preview(path);
-    if (!res.ok) return showToast('❌ ' + res.error);
-    document.getElementById('previewTitle').textContent = `${res.name}（${res.chars.toLocaleString()} 字）`;
-    document.getElementById('previewBody').textContent = res.content;
-    document.getElementById('previewModal').classList.add('open');
-  }
-
-  function closePreview() {
-    document.getElementById('previewModal').classList.remove('open');
-  }
-
-  function openFile(path) {
-    window.pywebview.api.open_file_default(path);
-  }
-
-  // Drag visual feedback (actual file paths handled by Python pywebview DOM drop hook)
   const dz = document.getElementById('dropzone');
-  ['dragenter', 'dragover'].forEach(evt => {
-    document.addEventListener(evt, e => { e.preventDefault(); dz.classList.add('dragover'); });
-  });
-  ['dragleave', 'drop'].forEach(evt => {
-    document.addEventListener(evt, e => { e.preventDefault(); dz.classList.remove('dragover'); });
-  });
+  ['dragenter', 'dragover'].forEach(e => document.addEventListener(e, ev => { ev.preventDefault(); dz.classList.add('dragover'); }));
+  ['dragleave', 'drop'].forEach(e => document.addEventListener(e, ev => { ev.preventDefault(); dz.classList.remove('dragover'); }));
 
   window.addEventListener('pywebviewready', async () => {
-    const files = await window.pywebview.api.get_staged_files();
-    renderStaged(files);
+    renderStaged(await window.pywebview.api.get_staged_files());
+    renderQueue(await window.pywebview.api.get_queue());
+    const s = await window.pywebview.api.get_settings();
+    if (s.missing_keys && s.missing_keys.length) {
+      showToast('👋 欢迎使用！请先点右上角「⚙️ 设置」填写免费 API Key');
+    }
   });
 
-  // Called from Python after native macOS drop event
   window.__onNativeFilesDropped = function(files, added) {
     renderStaged(files);
     if (added > 0) showToast(`📥 已拖入 ${added} 个文件`);
@@ -1677,8 +1608,6 @@ HTML_UI = r"""<!DOCTYPE html>
 
 
 def _bind_native_drop(window: webview.Window, api: Course2NotionAPI) -> None:
-    """Bind pywebview DOM drop handler to receive real macOS POSIX file paths."""
-
     def on_drag(e):
         pass
 
@@ -1688,9 +1617,7 @@ def _bind_native_drop(window: webview.Window, api: Course2NotionAPI) -> None:
         if paths:
             res = api.add_paths(paths)
             payload = json.dumps(res["files"], ensure_ascii=False)
-            window.evaluate_js(
-                f"window.__onNativeFilesDropped({payload}, {int(res['added'])});"
-            )
+            window.evaluate_js(f"window.__onNativeFilesDropped({payload}, {int(res['added'])});")
 
     window.dom.document.events.dragenter += DOMEventHandler(on_drag, True, True)
     window.dom.document.events.dragover += DOMEventHandler(on_drag, True, True, debounce=200)
@@ -1700,12 +1627,12 @@ def _bind_native_drop(window: webview.Window, api: Course2NotionAPI) -> None:
 def launch_gui(initial_paths: Optional[List[str]] = None) -> None:
     api = Course2NotionAPI(initial_paths=initial_paths)
     window = webview.create_window(
-        title="德语 B1 课程转录 · course2notion-b1",
+        title="Course2Notion · 轻量云端课程转录工作台",
         html=HTML_UI,
         js_api=api,
-        width=980,
-        height=760,
-        min_size=(760, 600),
+        width=1020,
+        height=780,
+        min_size=(780, 620),
         background_color="#f4f6fb",
     )
     api.window = window
