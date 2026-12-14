@@ -57,6 +57,7 @@ class Settings:
     )
 
     eye_fps: float = 0.25
+    speaker_diarization: bool = True
     scene_detect: bool = True
     scene_threshold: float = 0.025
     scene_heartbeat_seconds: int = 15
@@ -142,6 +143,7 @@ class Settings:
                 ],
             ),
             eye_fps=float(os.getenv("EYE_FPS", "0.25")),
+            speaker_diarization=os.getenv("SPEAKER_DIARIZATION", "true").strip().lower() not in ("0", "false", "no", "off"),
             scene_detect=os.getenv("SCENE_DETECT", "true").strip().lower() not in ("0", "false", "no", "off"),
             scene_threshold=float(os.getenv("SCENE_THRESHOLD", "0.025")),
             scene_heartbeat_seconds=int(os.getenv("SCENE_HEARTBEAT_SECONDS", "15")),
@@ -207,6 +209,7 @@ def save_user_env(updates: Dict[str, str], env_path: Path | None = None) -> Path
         "GEMINI_API_KEY",
         "GEMINI_EYE_MODELS",
         "EYE_FPS",
+        "SPEAKER_DIARIZATION",
         "SCENE_DETECT",
         "SCENE_THRESHOLD",
         "SCENE_HEARTBEAT_SECONDS",

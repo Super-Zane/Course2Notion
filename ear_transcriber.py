@@ -15,6 +15,54 @@ ASSEMBLYAI_BASE = "https://api.assemblyai.com/v2"
 DEEPGRAM_URL = "https://api.deepgram.com/v1/listen"
 
 
+def _infer_speaker_roles(utterances: List[Tuple[str, float, str]]) -> Tuple[Dict[str, str], str]:
+    """
+    Infer which speaker ID is the Teacher vs Student (Me) in a 1-on-1 / classroom recording.
+    Heuristics:
+      1. In a 2-speaker class, the speaker who addresses the other as '老师' more often is likely Student;
+         otherwise the speaker with the most spoken characters is Teacher.
+      2. For >2 speakers, top speaker = 老师, second = 我/学生, others = 说话人 X.
+    Returns (speaker_id -> display_tag, summary_note).
+    """
+    char_counts: Dict[str, int] = {}
+    calls_teacher: Dict[str, int] = {}
+    for spk, _, text in utterances:
+        char_counts[spk] = char_counts.get(spk, 0) + len(text)
+        if "老师" in text:
+            calls_teacher[spk] = calls_teacher.get(spk, 0) + text.count("老师")
+
+    if not char_counts:
+        return {}, ""
+
+    ranked = sorted(char_counts.keys(), key=lambda s: char_counts[s], reverse=True)
+    total_chars = max(1, sum(char_counts.values()))
+    role_map: Dict[str, str] = {}
+
+    if len(ranked) == 1:
+        s0 = ranked[0]
+        role_map[s0] = f"【老师 / 说话人 {s0}】"
+    else:
+        # Decide teacher vs student between top 2 speakers
+        s_top, s_sec = ranked[0], ranked[1]
+        # If top speaker repeatedly says '老师' while second rarely does, flip
+        if calls_teacher.get(s_top, 0) >= 3 and calls_teacher.get(s_top, 0) > calls_teacher.get(s_sec, 0) * 2:
+            teacher_id, student_id = s_sec, s_top
+        else:
+            teacher_id, student_id = s_top, s_sec
+
+        role_map[teacher_id] = f"【老师 ({teacher_id})】"
+        role_map[student_id] = f"【我 / 学生 ({student_id})】"
+        for other in ranked[2:]:
+            role_map[other] = f"【说话人 {other}】"
+
+    summary_parts = [
+        f"{role_map[s]} 占比 {char_counts[s] * 100.0 / total_chars:.1f}% ({char_counts[s]:,} 字)"
+        for s in ranked
+    ]
+    summary = " | ".join(summary_parts)
+    return role_map, summary
+
+
 def _iter_file_chunks(path: Path, chunk_size: int = 5 * 1024 * 1024):
     with path.open("rb") as f:
         while True:
@@ -92,9 +140,12 @@ def _transcribe_assemblyai(
             "language_codes": ["zh", "de", "en"],
             "disfluencies": False,
         }
+        if settings.speaker_diarization:
+            payload["speaker_labels"] = True
         console.print(
             f"[cyan]🎧 [AssemblyAI] 提交多语种听写任务:[/cyan] "
-            f"speech_models={payload['speech_models']}, language_codes={payload['language_codes']}"
+            f"speech_models={payload['speech_models']}, language_codes={payload['language_codes']}, "
+            f"speaker_labels={payload.get('speaker_labels', False)}"
         )
         job_resp = _request_with_retry(
             client,
@@ -131,23 +182,42 @@ def _transcribe_assemblyai(
             time.sleep(poll_interval)
             poll_interval = min(10.0, poll_interval + 1.0)
 
-        # 4. Fetch sentence-level timestamps
-        sent_resp = _request_with_retry(
-            client,
-            "GET",
-            f"{ASSEMBLYAI_BASE}/transcript/{transcript_id}/sentences",
-            headers=headers,
-        )
+        # 4. Prefer speaker-diarized utterances when speaker_labels is enabled
         lines: List[str] = []
-        if sent_resp.status_code == 200:
-            sentences = sent_resp.json().get("sentences") or []
-            for sent in sentences:
-                text = (sent.get("text") or "").strip()
+        speaker_summary = ""
+        raw_utterances = result_json.get("utterances") or []
+        if settings.speaker_diarization and raw_utterances:
+            parsed_utts: List[Tuple[str, float, str]] = []
+            for utt in raw_utterances:
+                text = (utt.get("text") or "").strip()
                 if not text:
                     continue
-                start_sec = float(sent.get("start", 0)) / 1000.0
+                spk = str(utt.get("speaker") or "A")
+                start_sec = float(utt.get("start", 0)) / 1000.0
+                parsed_utts.append((spk, start_sec, text))
+            role_map, speaker_summary = _infer_speaker_roles(parsed_utts)
+            for spk, start_sec, text in parsed_utts:
                 ts = format_timestamp(start_sec, force_hours=force_hours)
-                lines.append(f"{ts} {text}")
+                tag = role_map.get(spk, f"【说话人 {spk}】")
+                lines.append(f"{ts} **{tag}** {text}")
+
+        # Fallback to sentence-level timestamps when diarization disabled or unavailable
+        if not lines:
+            sent_resp = _request_with_retry(
+                client,
+                "GET",
+                f"{ASSEMBLYAI_BASE}/transcript/{transcript_id}/sentences",
+                headers=headers,
+            )
+            if sent_resp.status_code == 200:
+                sentences = sent_resp.json().get("sentences") or []
+                for sent in sentences:
+                    text = (sent.get("text") or "").strip()
+                    if not text:
+                        continue
+                    start_sec = float(sent.get("start", 0)) / 1000.0
+                    ts = format_timestamp(start_sec, force_hours=force_hours)
+                    lines.append(f"{ts} {text}")
 
         # Fallback if /sentences returned nothing
         if not lines:
@@ -176,12 +246,12 @@ def _transcribe_assemblyai(
     header = [
         "# 专职耳朵：课堂音频逐字稿 (01_ear_transcript)",
         "",
-        f"> ASR 引擎：AssemblyAI (`speech_models={settings.assemblyai_speech_models}`, `language_codes=['zh', 'de', 'en']`)",
+        f"> ASR 引擎：AssemblyAI (`speech_models={settings.assemblyai_speech_models}`, `language_codes=['zh', 'de', 'en']`, `speaker_labels={settings.speaker_diarization}`)",
         f"> 句段总数：{len(lines)}",
-        "",
-        "---",
-        "",
     ]
+    if speaker_summary:
+        header.append(f"> 说话人自动角色识别（供 AI 区分老师讲解 vs 学生提问/口语练习）：{speaker_summary}")
+    header.extend(["", "---", ""])
     md = "\n".join(header + lines).strip() + "\n"
     meta = {
         "provider": "assemblyai",
@@ -207,6 +277,7 @@ def _transcribe_deepgram(
         "language": "multi",
         "smart_format": "true",
         "utterances": "true",
+        "diarize": "true" if settings.speaker_diarization else "false",
     }
     headers = {
         "Authorization": f"Token {settings.deepgram_api_key}",
@@ -232,13 +303,29 @@ def _transcribe_deepgram(
     results = data.get("results", {})
     utterances = results.get("utterances") or []
     lines: List[str] = []
-    for utt in utterances:
-        text = (utt.get("transcript") or "").strip()
-        if not text:
-            continue
-        start_sec = float(utt.get("start", 0.0))
-        ts = format_timestamp(start_sec, force_hours=force_hours)
-        lines.append(f"{ts} {text}")
+    speaker_summary = ""
+    if settings.speaker_diarization and utterances and any("speaker" in u for u in utterances):
+        parsed_utts: List[Tuple[str, float, str]] = []
+        for utt in utterances:
+            text = (utt.get("transcript") or "").strip()
+            if not text:
+                continue
+            spk = str(utt.get("speaker", 0))
+            start_sec = float(utt.get("start", 0.0))
+            parsed_utts.append((spk, start_sec, text))
+        role_map, speaker_summary = _infer_speaker_roles(parsed_utts)
+        for spk, start_sec, text in parsed_utts:
+            ts = format_timestamp(start_sec, force_hours=force_hours)
+            tag = role_map.get(spk, f"【说话人 {spk}】")
+            lines.append(f"{ts} **{tag}** {text}")
+    else:
+        for utt in utterances:
+            text = (utt.get("transcript") or "").strip()
+            if not text:
+                continue
+            start_sec = float(utt.get("start", 0.0))
+            ts = format_timestamp(start_sec, force_hours=force_hours)
+            lines.append(f"{ts} {text}")
 
     if not lines:
         channels = results.get("channels") or []
@@ -252,12 +339,12 @@ def _transcribe_deepgram(
     header = [
         "# 专职耳朵：课堂音频逐字稿 (01_ear_transcript)",
         "",
-        "> ASR 引擎：Deepgram (`model=nova-3`, `language=multi`, `smart_format=true`, `utterances=true`)",
+        f"> ASR 引擎：Deepgram (`model=nova-3`, `language=multi`, `smart_format=true`, `utterances=true`, `diarize={settings.speaker_diarization}`)",
         f"> 句段总数：{len(lines)}",
-        "",
-        "---",
-        "",
     ]
+    if speaker_summary:
+        header.append(f"> 说话人自动角色识别（供 AI 区分老师讲解 vs 学生提问/口语练习）：{speaker_summary}")
+    header.extend(["", "---", ""])
     md = "\n".join(header + lines).strip() + "\n"
     meta = {
         "provider": "deepgram",

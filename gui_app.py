@@ -814,6 +814,7 @@ class Course2NotionAPI:
             "deepgram_api_key": self.settings.deepgram_api_key,
             "gemini_api_key": self.settings.gemini_api_key,
             "gemini_eye_models": ",".join(self.settings.gemini_eye_models),
+            "speaker_diarization": self.settings.speaker_diarization,
             "scene_detect": self.settings.scene_detect,
             "scene_threshold": str(self.settings.scene_threshold),
             "eye_fps": str(self.settings.eye_fps),
@@ -843,6 +844,7 @@ class Course2NotionAPI:
                 "DEEPGRAM_API_KEY": str(form.get("deepgram_api_key", "")).strip(),
                 "GEMINI_API_KEY": str(form.get("gemini_api_key", "")).strip(),
                 "GEMINI_EYE_MODELS": str(form.get("gemini_eye_models", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-4-hydrogen")).strip(),
+                "SPEAKER_DIARIZATION": "true" if form.get("speaker_diarization", True) else "false",
                 "SCENE_DETECT": "true" if form.get("scene_detect", True) else "false",
                 "SCENE_THRESHOLD": str(form.get("scene_threshold", "0.025")).strip(),
                 "EYE_FPS": str(form.get("eye_fps", "0.25")).strip(),
@@ -1348,7 +1350,12 @@ HTML_UI = r"""<!DOCTYPE html>
           <label>合并包切分字数阈值</label>
           <input type="text" id="setMaxChars" placeholder="24000" />
         </div>
-        <div class="form-field"></div>
+        <div class="form-field">
+          <label style="display:flex; align-items:center; gap:6px; cursor:pointer; margin-top:4px;">
+            <input type="checkbox" id="setDiarize" /> 🎙️ 开启说话人区分（自动标注【老师】与【我 / 学生】）
+          </label>
+          <span class="form-hint">AssemblyAI / Deepgram 自动按声纹区分发言者，方便 AI 抓老师重点与记录我的口语错句</span>
+        </div>
 
         <div class="form-section-title">4. 可选：Notion API 一键同步 & 输出目录</div>
         <div class="form-field">
@@ -1947,6 +1954,7 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('setDgKey').value = s.deepgram_api_key || '';
     document.getElementById('setGeminiKey').value = s.gemini_api_key || '';
     document.getElementById('setGeminiModels').value = s.gemini_eye_models || '';
+    document.getElementById('setDiarize').checked = (s.speaker_diarization !== false);
     document.getElementById('setSceneDetect').checked = !!s.scene_detect;
     document.getElementById('setSceneTh').value = s.scene_threshold || '0.025';
     document.getElementById('setEyeFps').value = s.eye_fps || '0.25';
@@ -1975,6 +1983,7 @@ HTML_UI = r"""<!DOCTYPE html>
       deepgram_api_key: document.getElementById('setDgKey').value,
       gemini_api_key: document.getElementById('setGeminiKey').value,
       gemini_eye_models: document.getElementById('setGeminiModels').value,
+      speaker_diarization: document.getElementById('setDiarize').checked,
       scene_detect: document.getElementById('setSceneDetect').checked,
       scene_threshold: document.getElementById('setSceneTh').value,
       eye_fps: document.getElementById('setEyeFps').value,
