@@ -40,6 +40,11 @@ from providers import (
     load_providers,
     upsert_provider,
 )
+from skills import (
+    delete_custom_skill,
+    list_all_skills,
+    upsert_custom_skill,
+)
 from utils import (
     AUDIO_EXTENSIONS,
     DOC_EXTENSIONS,
@@ -222,7 +227,9 @@ class Course2NotionAPI:
         except Exception as exc:
             return {"ok": False, "error": str(exc), "files": self.staged_files}
 
-    def enqueue_staged(self, force: bool = False, keep_tmp: bool = False) -> Dict[str, Any]:
+    def enqueue_staged(
+        self, force: bool = False, keep_tmp: bool = False, skill_id: str = ""
+    ) -> Dict[str, Any]:
         """Convert staged files into 1 or more batch queue tasks (1 task per video/audio)."""
         videos = [f["path"] for f in self.staged_files if f["kind"] == "video"]
         audios = [f["path"] for f in self.staged_files if f["kind"] == "audio"]
@@ -246,6 +253,7 @@ class Course2NotionAPI:
                     "doc_paths": list(docs),
                     "force": bool(force),
                     "keep_tmp": bool(keep_tmp),
+                    "skill_id": skill_id or self.settings.default_skill_id,
                     "status": "pending",
                     "progress": 0,
                     "output_dir": "",
@@ -267,6 +275,7 @@ class Course2NotionAPI:
                         "doc_paths": assigned_docs,
                         "force": bool(force),
                         "keep_tmp": bool(keep_tmp),
+                        "skill_id": skill_id or self.settings.default_skill_id,
                         "status": "pending",
                         "progress": 0,
                         "output_dir": "",
@@ -293,7 +302,9 @@ class Course2NotionAPI:
             self.queue = [q for q in self.queue if q["status"] in ("pending", "running")]
         return self.get_queue()
 
-    def start_job(self, force: bool = False, keep_tmp: bool = False) -> Dict[str, Any]:
+    def start_job(
+        self, force: bool = False, keep_tmp: bool = False, skill_id: str = ""
+    ) -> Dict[str, Any]:
         """Enqueue staged files (if any) and start processing the batch queue."""
         self.settings = Settings.load()
         missing = self.settings.validate_api_keys()
@@ -304,7 +315,7 @@ class Course2NotionAPI:
             }
 
         if self.staged_files:
-            enq = self.enqueue_staged(force=force, keep_tmp=keep_tmp)
+            enq = self.enqueue_staged(force=force, keep_tmp=keep_tmp, skill_id=skill_id)
             if not enq.get("ok"):
                 return enq
 
@@ -506,6 +517,7 @@ class Course2NotionAPI:
                 settings=self.settings,
                 tmp_dir=tmp_dir,
                 keep_tmp=keep_tmp,
+                skill_id=task.get("skill_id") or self.settings.default_skill_id,
             )
             self._set_stage("export", "done")
             deliverables = self._scan_deliverables(out_dir)
@@ -546,19 +558,53 @@ class Course2NotionAPI:
         self.settings = Settings.load()
         return list_available_llm_targets(self.settings)
 
-    def generate_notes_compare(self, out_dir: str, target_ids: List[str]) -> Dict[str, Any]:
+    def generate_notes_compare(
+        self, out_dir: str, target_ids: List[str], skill_id: str = ""
+    ) -> Dict[str, Any]:
         try:
             self.settings = Settings.load()
             results = synthesize_notes_multi(
                 target_ids=target_ids,
                 out_dir=Path(out_dir),
                 settings=self.settings,
+                skill_id=skill_id or self.settings.default_skill_id,
             )
             return {
                 "ok": True,
                 "results": results,
                 "deliverables": self._scan_deliverables(Path(out_dir)),
             }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    # ------------------------------------------------------------------
+    # Note Skills Hub APIs
+    # ------------------------------------------------------------------
+    def get_skills(self) -> Dict[str, Any]:
+        self.settings = Settings.load()
+        skills = list_all_skills()
+        default_id = self.settings.default_skill_id or (skills[0]["id"] if skills else "")
+        return {"skills": skills, "default_skill_id": default_id}
+
+    def save_skill(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            skills = upsert_custom_skill(entry)
+            return {"ok": True, "skills": skills}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def remove_skill(self, skill_id: str) -> Dict[str, Any]:
+        try:
+            skills = delete_custom_skill(skill_id)
+            return {"ok": True, "skills": skills}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def set_default_skill(self, skill_id: str) -> Dict[str, Any]:
+        try:
+            save_user_env({"DEFAULT_SKILL_ID": skill_id})
+            self.settings = Settings.load()
+            return {"ok": True, "default_skill_id": skill_id}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1044,6 +1090,7 @@ HTML_UI = r"""<!DOCTYPE html>
     <div class="tabs">
       <button class="tab-btn active" id="tabWork" onclick="switchTab('work')">✨ 批量工作台</button>
       <button class="tab-btn" id="tabHistory" onclick="switchTab('history')">📚 领取 MD / 直出笔记</button>
+      <button class="tab-btn" id="tabSkills" onclick="switchTab('skills')">🧠 笔记 Skill</button>
       <button class="tab-btn" id="tabSettings" onclick="switchTab('settings')">⚙️ 设置</button>
     </div>
   </div>
@@ -1063,9 +1110,10 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <div class="quick-bar">
-        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
           <button class="btn btn-secondary" onclick="pickFiles()">＋ 添加文件</button>
           <button class="btn btn-secondary" onclick="loadICloud()">☁️ 加载 iCloud 课程</button>
+          <select id="workSkillSelect" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text); max-width:290px;" title="选择本次输出提示词所用的笔记 Skill"></select>
         </div>
         <button class="btn btn-ghost hidden" id="btnClear" onclick="clearFiles()">清空待选</button>
       </div>
@@ -1141,6 +1189,48 @@ HTML_UI = r"""<!DOCTYPE html>
         <button class="btn btn-secondary btn-xs" onclick="refreshHistory()">🔄 刷新</button>
       </div>
       <div id="historyContainer" style="display:flex; flex-direction:column; gap:14px;"></div>
+    </div>
+  </div>
+
+  <!-- SKILLS TAB -->
+  <div id="viewSkills" class="hidden">
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; flex-wrap:wrap; gap:8px;">
+        <div>
+          <div style="font-size:15px; font-weight:700;">🧠 笔记输出 Skill 模板库</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;">内置多套精选笔记模板，支持自由新建/编辑个人专属 Skill，并可随时设为默认或按课切换</div>
+        </div>
+        <button class="btn btn-primary btn-xs" onclick="resetSkillForm()">➕ 新建自定义 Skill</button>
+      </div>
+
+      <div id="skillsList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:16px;"></div>
+
+      <div style="border:1px dashed rgba(79,70,229,0.35); border-radius:12px; padding:14px; background:rgba(79,70,229,0.03);">
+        <div style="font-size:13px; font-weight:700; margin-bottom:10px;" id="skillFormTitle">➕ 创建 / 编辑自定义 Skill</div>
+        <input type="hidden" id="skillId" />
+        <div class="form-grid">
+          <div class="form-field">
+            <label>Skill 名称</label>
+            <input type="text" id="skillName" placeholder="例如：我的德语 B1 冲刺笔记 Skill" />
+          </div>
+          <div class="form-field">
+            <label>图标 Emoji</label>
+            <input type="text" id="skillIcon" placeholder="🎧" value="📝" />
+          </div>
+          <div class="form-field full">
+            <label>简介说明</label>
+            <input type="text" id="skillDesc" placeholder="简短描述适用场景与输出结构" />
+          </div>
+          <div class="form-field full">
+            <label>Skill 完整指令 / 提示词正文（可选占位符：{{LESSON_NAME}}、{{DURATION}}、{{SPLIT_NOTICE}}）</label>
+            <textarea id="skillContent" rows="12" style="border:1px solid var(--border); border-radius:10px; padding:10px 12px; font-family:ui-monospace,Menlo,monospace; font-size:12px; line-height:1.55; resize:vertical; user-select:text;"></textarea>
+          </div>
+        </div>
+        <div style="margin-top:10px; display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn btn-secondary btn-xs" onclick="resetSkillForm()">清空重置</button>
+          <button type="button" class="btn btn-primary btn-xs" onclick="saveSkillUI()">💾 保存 Skill</button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1304,6 +1394,8 @@ HTML_UI = r"""<!DOCTYPE html>
 <script>
   let pollTimer = null;
   let cachedLLMTargets = [];
+  let cachedSkills = [];
+  let defaultSkillId = '';
 
   function showToast(msg) {
     const el = document.getElementById('toast');
@@ -1320,12 +1412,103 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   function switchTab(tab) {
-    ['work', 'history', 'settings'].forEach(t => {
+    ['work', 'history', 'skills', 'settings'].forEach(t => {
       document.getElementById('tab' + t[0].toUpperCase() + t.slice(1)).classList.toggle('active', t === tab);
       document.getElementById('view' + t[0].toUpperCase() + t.slice(1)).classList.toggle('hidden', t !== tab);
     });
     if (tab === 'history') refreshHistory();
+    if (tab === 'skills') refreshSkills();
     if (tab === 'settings') loadSettings();
+  }
+
+  async function refreshSkills() {
+    const res = await window.pywebview.api.get_skills();
+    cachedSkills = res.skills || [];
+    defaultSkillId = res.default_skill_id || (cachedSkills[0] ? cachedSkills[0].id : '');
+
+    // Populate work dropdown
+    const workSel = document.getElementById('workSkillSelect');
+    if (workSel) {
+      const cur = workSel.value || defaultSkillId;
+      workSel.innerHTML = cachedSkills.map(s => `<option value="${esc(s.id)}">${esc(s.icon || '📝')} ${esc(s.name)}</option>`).join('');
+      if (cur && cachedSkills.some(s => s.id === cur)) workSel.value = cur;
+      else if (defaultSkillId) workSel.value = defaultSkillId;
+    }
+
+    // Render Skills management list
+    const listBox = document.getElementById('skillsList');
+    if (!listBox) return;
+    listBox.innerHTML = cachedSkills.map(s => {
+      const isDef = s.id === defaultSkillId;
+      const badge = s.builtin ? '<span class="kind-tag q-pending">内置模板</span>' : '<span class="kind-tag kind-doc">我的自定义</span>';
+      const defTag = isDef ? '<span class="kind-tag kind-video">⭐ 当前默认</span>' : '';
+      return `
+        <div class="file-row" style="align-items:flex-start;">
+          <div style="min-width:0; flex:1;">
+            <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+              <span style="font-size:15px;">${esc(s.icon || '📝')}</span>
+              <strong style="font-size:13.5px;">${esc(s.name)}</strong>
+              ${badge} ${defTag}
+            </div>
+            <div style="font-size:12px; color:var(--muted); margin-top:4px;">${esc(s.description || '')}</div>
+          </div>
+          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            ${!isDef ? `<button class="btn btn-secondary btn-xs" onclick="setDefaultSkillUI('${escJs(s.id)}')">⭐ 设为默认</button>` : ''}
+            <button class="btn btn-secondary btn-xs" onclick="loadSkillIntoForm('${escJs(s.id)}', false)">${s.builtin ? '📋 复制修改' : '✏️ 编辑'}</button>
+            ${!s.builtin ? `<button class="btn btn-ghost btn-xs" onclick="deleteSkillUI('${escJs(s.id)}')">删除</button>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function resetSkillForm() {
+    document.getElementById('skillId').value = '';
+    document.getElementById('skillName').value = '';
+    document.getElementById('skillIcon').value = '📝';
+    document.getElementById('skillDesc').value = '';
+    document.getElementById('skillContent').value = '';
+    document.getElementById('skillFormTitle').textContent = '➕ 创建新的自定义 Skill';
+  }
+
+  function loadSkillIntoForm(sid) {
+    const s = cachedSkills.find(x => x.id === sid);
+    if (!s) return;
+    document.getElementById('skillId').value = s.builtin ? '' : s.id;
+    document.getElementById('skillName').value = s.builtin ? (s.name + '（我的修改版）') : s.name;
+    document.getElementById('skillIcon').value = s.icon || '📝';
+    document.getElementById('skillDesc').value = s.description || '';
+    document.getElementById('skillContent').value = s.content || '';
+    document.getElementById('skillFormTitle').textContent = s.builtin ? `📋 基于内置模板创建自定义版：${s.name}` : `✏️ 正在编辑：${s.name}`;
+    document.getElementById('skillContent').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  async function saveSkillUI() {
+    const res = await window.pywebview.api.save_skill({
+      id: document.getElementById('skillId').value,
+      name: document.getElementById('skillName').value,
+      icon: document.getElementById('skillIcon').value,
+      description: document.getElementById('skillDesc').value,
+      content: document.getElementById('skillContent').value,
+    });
+    if (!res.ok) return showToast('❌ ' + res.error);
+    resetSkillForm();
+    await refreshSkills();
+    showToast('✅ 笔记 Skill 已保存！');
+  }
+
+  async function setDefaultSkillUI(sid) {
+    const res = await window.pywebview.api.set_default_skill(sid);
+    if (!res.ok) return showToast('❌ ' + res.error);
+    await refreshSkills();
+    showToast('⭐ 已设为默认笔记输出 Skill');
+  }
+
+  async function deleteSkillUI(sid) {
+    const res = await window.pywebview.api.remove_skill(sid);
+    if (!res.ok) return showToast('❌ ' + res.error);
+    await refreshSkills();
+    showToast('🗑️ 已删除自定义 Skill');
   }
 
   function toggleKeyVisibility(show) {
@@ -1424,7 +1607,8 @@ HTML_UI = r"""<!DOCTYPE html>
   async function enqueueStaged() {
     const res = await window.pywebview.api.enqueue_staged(
       document.getElementById('chkForce').checked,
-      document.getElementById('chkKeepTmp').checked
+      document.getElementById('chkKeepTmp').checked,
+      document.getElementById('workSkillSelect').value || ''
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged([]);
@@ -1438,7 +1622,8 @@ HTML_UI = r"""<!DOCTYPE html>
   async function startJob() {
     const res = await window.pywebview.api.start_job(
       document.getElementById('chkForce').checked,
-      document.getElementById('chkKeepTmp').checked
+      document.getElementById('chkKeepTmp').checked,
+      document.getElementById('workSkillSelect').value || ''
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged(await window.pywebview.api.get_staged_files());
@@ -1501,6 +1686,7 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   async function refreshHistory() {
+    await refreshSkills();
     cachedLLMTargets = await window.pywebview.api.get_llm_targets();
     const entries = await window.pywebview.api.list_history();
     const box = document.getElementById('historyContainer');
@@ -1508,6 +1694,7 @@ HTML_UI = r"""<!DOCTYPE html>
       box.innerHTML = '<div style="color:var(--muted); font-size:13px; padding:12px 0;">暂无已完成的转录记录。</div>';
       return;
     }
+    const skillOptsHtml = cachedSkills.map(s => `<option value="${esc(s.id)}" ${s.id === defaultSkillId ? 'selected' : ''}>${esc(s.icon || '📝')} ${esc(s.name)}</option>`).join('');
     box.innerHTML = entries.map((entry, idx) => {
       const llmChips = cachedLLMTargets.map(t => `
         <label class="llm-chip ${t.configured ? '' : 'disabled'}" title="${t.configured ? '已配置 Key' : '请先在 ⚙️ 设置中配置对应 API Key'}">
@@ -1543,8 +1730,11 @@ HTML_UI = r"""<!DOCTYPE html>
           <div class="deliver-grid">${cards}</div>
           <div class="llm-panel">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-              <strong style="font-size:12.5px;">✨ 可选：云端多模型一键直出 Notion 笔记（勾选多个自动并排对比）</strong>
-              <button class="btn btn-primary btn-xs" id="btnGen-${idx}" onclick="runMultiModel(${idx}, '${escJs(entry.path)}', '${escJs(entry.name)}')">⚡ 一键生成 / 对比</button>
+              <strong style="font-size:12.5px;">✨ 选择笔记 Skill + 多模型一键直出（勾选多个自动并排对比）</strong>
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <select id="histSkill-${idx}" style="border:1px solid var(--border); border-radius:8px; padding:5px 8px; font-size:11.5px; background:white; max-width:240px;">${skillOptsHtml}</select>
+                <button class="btn btn-primary btn-xs" id="btnGen-${idx}" onclick="runMultiModel(${idx}, '${escJs(entry.path)}', '${escJs(entry.name)}')">⚡ 一键生成 / 对比</button>
+              </div>
             </div>
             <div class="llm-checks">${llmChips}</div>
           </div>
@@ -1556,12 +1746,13 @@ HTML_UI = r"""<!DOCTYPE html>
   async function runMultiModel(idx, outDir, lessonTitle) {
     const selected = Array.from(document.querySelectorAll(`.llm-chk-${idx}:checked`)).map(el => el.value);
     if (!selected.length) return showToast('请先勾选至少 1 个已配置 Key 的模型');
+    const skillId = (document.getElementById(`histSkill-${idx}`) || {}).value || '';
     const btn = document.getElementById(`btnGen-${idx}`);
     btn.disabled = true;
     btn.textContent = '⏳ 云端并行生成中...';
     showToast(`正在调用 ${selected.length} 个模型生成笔记，请稍候...`);
 
-    const res = await window.pywebview.api.generate_notes_compare(outDir, selected);
+    const res = await window.pywebview.api.generate_notes_compare(outDir, selected, skillId);
     btn.disabled = false;
     btn.textContent = '⚡ 一键生成 / 对比';
     if (!res.ok) return showToast('❌ 生成失败：' + res.error);
@@ -1801,6 +1992,7 @@ HTML_UI = r"""<!DOCTYPE html>
   ['dragleave', 'drop'].forEach(e => document.addEventListener(e, ev => { ev.preventDefault(); dz.classList.remove('dragover'); }));
 
   window.addEventListener('pywebviewready', async () => {
+    await refreshSkills();
     renderStaged(await window.pywebview.api.get_staged_files());
     renderQueue(await window.pywebview.api.get_queue());
     const s = await window.pywebview.api.get_settings();

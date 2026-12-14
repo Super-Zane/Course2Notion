@@ -40,6 +40,7 @@ def _parse_csv(value: str | None, default: List[str]) -> List[str]:
 class Settings:
     ear_provider: str = "assemblyai"
     eye_provider: str = "gemini_pool"
+    default_skill_id: str = ""
     assemblyai_api_key: str = ""
     assemblyai_speech_models: List[str] = field(
         default_factory=lambda: ["assemblyai-stt-3-7", "universal-2"]
@@ -124,6 +125,7 @@ class Settings:
         return cls(
             ear_provider=os.getenv("EAR_PROVIDER", "assemblyai").strip(),
             eye_provider=os.getenv("EYE_PROVIDER", "gemini_pool").strip(),
+            default_skill_id=os.getenv("DEFAULT_SKILL_ID", "").strip(),
             assemblyai_api_key=os.getenv("ASSEMBLYAI_API_KEY", "").strip(),
             assemblyai_speech_models=_parse_csv(
                 os.getenv("ASSEMBLYAI_SPEECH_MODELS"),
@@ -198,6 +200,7 @@ def save_user_env(updates: Dict[str, str], env_path: Path | None = None) -> Path
     ordered_keys = [
         "EAR_PROVIDER",
         "EYE_PROVIDER",
+        "DEFAULT_SKILL_ID",
         "ASSEMBLYAI_API_KEY",
         "ASSEMBLYAI_SPEECH_MODELS",
         "DEEPGRAM_API_KEY",

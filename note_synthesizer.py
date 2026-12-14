@@ -164,18 +164,27 @@ def synthesize_note_single(
     target_id: str,
     out_dir: Path,
     settings: Settings,
+    skill_id: str | None = None,
 ) -> Dict[str, Any]:
-    """Generate a Notion-ready study note using any configured provider (OpenAI / Claude / Gemini)."""
+    """Generate a Notion-ready study note using any configured provider (OpenAI / Claude / Gemini) and chosen Skill."""
     prompt_path = out_dir / "03_chatgpt_prompt.md"
     merged_path = out_dir / "04_merged_pack.md"
     if not merged_path.exists():
         raise FileNotFoundError(f"未找到合并材料包: {merged_path}")
 
-    prompt_text = (
-        prompt_path.read_text(encoding="utf-8")
-        if prompt_path.exists()
-        else "请将以下课堂材料整理为结构化 Notion 复习笔记。"
-    )
+    prompt_text = ""
+    if skill_id:
+        from skills import get_skill_by_id
+
+        sk = get_skill_by_id(skill_id)
+        if sk and sk.get("content"):
+            prompt_text = sk["content"].replace("{{SPLIT_NOTICE}}", "").replace("{{LESSON_NAME}}", out_dir.name)
+    if not prompt_text:
+        prompt_text = (
+            prompt_path.read_text(encoding="utf-8")
+            if prompt_path.exists()
+            else "请将以下课堂材料整理为结构化 Notion 复习笔记。"
+        )
     merged_text = merged_path.read_text(encoding="utf-8")
 
     provider_label = "Cloud LLM"
@@ -228,6 +237,7 @@ def synthesize_notes_multi(
     target_ids: List[str],
     out_dir: Path,
     settings: Settings,
+    skill_id: str | None = None,
 ) -> List[Dict[str, Any]]:
     if not target_ids:
         raise ValueError("请至少选择一个生成笔记的模型")
@@ -235,7 +245,7 @@ def synthesize_notes_multi(
     results: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=min(4, len(target_ids))) as pool:
         future_map = {
-            pool.submit(synthesize_note_single, tid, out_dir, settings): tid
+            pool.submit(synthesize_note_single, tid, out_dir, settings, skill_id): tid
             for tid in target_ids
         }
         for fut in as_completed(future_map):

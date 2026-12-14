@@ -56,6 +56,7 @@ def build_delivery_package(
     settings: Settings,
     tmp_dir: Path,
     keep_tmp: bool = False,
+    skill_id: str | None = None,
 ) -> Path:
     """Create output/<YYYYMMDD>_<video_stem>/ with all deliverables."""
     date_prefix = datetime.now().strftime("%Y%m%d")
@@ -121,19 +122,31 @@ def build_delivery_package(
     elif parts_dir.exists():
         shutil.rmtree(parts_dir)
 
-    # 6. Render 03_chatgpt_prompt.md from prompts/notion_b1_prompt.md
-    template_path = settings.prompts_dir / "notion_b1_prompt.md"
-    if template_path.exists():
-        template = template_path.read_text(encoding="utf-8")
-    else:
-        template = (
-            "{{SPLIT_NOTICE}}\n\n"
-            "# 德语 B1 课堂笔记整理指令\n\n"
-            "- 课程名称：{{LESSON_NAME}}\n"
-            "- 课程时长：{{DURATION}}\n"
-            "- 字数统计：讲义 {{DOCX_CHARS}} / 耳朵 {{EAR_CHARS}} / 眼睛 {{EYE_CHARS}} / 合计 {{TOTAL_CHARS}}\n\n"
-            "请结合以下文件生成结构化 Notion 德语 B1 复习笔记：\n{{FILE_LIST}}\n"
-        )
+    # 6. Render 03_chatgpt_prompt.md from selected Note Skill (or prompts/notion_b1_prompt.md fallback)
+    chosen_skill_id = skill_id or getattr(settings, "default_skill_id", "") or ""
+    template = ""
+    try:
+        from skills import get_skill_by_id
+
+        skill = get_skill_by_id(chosen_skill_id)
+        if skill and skill.get("content"):
+            template = skill["content"]
+    except Exception:
+        template = ""
+
+    if not template:
+        template_path = settings.prompts_dir / "notion_b1_prompt.md"
+        if template_path.exists():
+            template = template_path.read_text(encoding="utf-8")
+        else:
+            template = (
+                "{{SPLIT_NOTICE}}\n\n"
+                "# 课程笔记整理指令\n\n"
+                "- 课程名称：{{LESSON_NAME}}\n"
+                "- 课程时长：{{DURATION}}\n"
+                "- 字数统计：讲义 {{DOCX_CHARS}} / 耳朵 {{EAR_CHARS}} / 眼睛 {{EYE_CHARS}} / 合计 {{TOTAL_CHARS}}\n\n"
+                "请结合以下文件生成结构化 Notion 复习笔记：\n{{FILE_LIST}}\n"
+            )
 
     file_list_lines = [
         "- `00_teacher_docx.md`（老师随堂讲义原稿，拼写与教材原句最高基准）",
@@ -172,6 +185,14 @@ def build_delivery_package(
         "{{FILE_LIST}}": "\n".join(file_list_lines),
     }
     rendered_prompt = template
+    if "{{SPLIT_NOTICE}}" not in rendered_prompt:
+        rendered_prompt = (
+            f"{split_notice}\n\n"
+            f"> 本课：`{lesson_name}` | 时长：`{format_duration_human(total_duration)}` | "
+            f"字数：讲义 {len(docx_text):,} / 耳朵 {len(ear_text):,} / 眼睛 {len(eye_text):,} / 合计 {len(merged_text):,}\n\n"
+            f"---\n\n"
+            + rendered_prompt
+        )
     for key, val in replacements.items():
         rendered_prompt = rendered_prompt.replace(key, val)
 
