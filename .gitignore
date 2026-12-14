@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+work/
+output/
+inbox/
+*.app/
+.DS_Store
