@@ -91,6 +91,8 @@ class Course2NotionAPI:
         self._lock = threading.Lock()
         self.staged_files: List[Dict[str, Any]] = []
         self.queue: List[Dict[str, Any]] = []
+        self._undo_stack: List[Dict[str, Any]] = []
+        self._redo_stack: List[Dict[str, Any]] = []
         self._queue_running = False
         self.job: Dict[str, Any] = {
             "status": "idle",  # idle | running | done | error
@@ -134,6 +136,76 @@ class Course2NotionAPI:
                     item.update(kwargs)
                     break
 
+    def _push_undo(self, label: str) -> None:
+        """Snapshot staged_files + queue before a mutating UI action for Cmd+Z undo."""
+        with self._lock:
+            snap = {
+                "label": label,
+                "staged_files": json.loads(json.dumps(self.staged_files)),
+                "queue": json.loads(json.dumps(self.queue)),
+            }
+            self._undo_stack.append(snap)
+            if len(self._undo_stack) > 30:
+                self._undo_stack.pop(0)
+            self._redo_stack.clear()
+
+    def undo_action(self) -> Dict[str, Any]:
+        with self._lock:
+            if not self._undo_stack:
+                return {"ok": False, "error": "没有可撤销的操作"}
+            prev = self._undo_stack.pop()
+            self._redo_stack.append(
+                {
+                    "label": prev["label"],
+                    "staged_files": json.loads(json.dumps(self.staged_files)),
+                    "queue": json.loads(json.dumps(self.queue)),
+                }
+            )
+            self.staged_files = prev["staged_files"]
+            # Preserve any currently running queue item safely
+            running_items = [q for q in self.queue if q.get("status") == "running"]
+            if running_items:
+                running_ids = {q["id"] for q in running_items}
+                restored_q = [q for q in prev["queue"] if q.get("id") not in running_ids]
+                self.queue = running_items + restored_q
+            else:
+                self.queue = prev["queue"]
+            return {
+                "ok": True,
+                "label": prev["label"],
+                "files": json.loads(json.dumps(self.staged_files)),
+                "queue": json.loads(json.dumps(self.queue)),
+                "can_undo": len(self._undo_stack) > 0,
+            }
+
+    def redo_action(self) -> Dict[str, Any]:
+        with self._lock:
+            if not self._redo_stack:
+                return {"ok": False, "error": "没有可重做的操作"}
+            nxt = self._redo_stack.pop()
+            self._undo_stack.append(
+                {
+                    "label": nxt["label"],
+                    "staged_files": json.loads(json.dumps(self.staged_files)),
+                    "queue": json.loads(json.dumps(self.queue)),
+                }
+            )
+            self.staged_files = nxt["staged_files"]
+            running_items = [q for q in self.queue if q.get("status") == "running"]
+            if running_items:
+                running_ids = {q["id"] for q in running_items}
+                restored_q = [q for q in nxt["queue"] if q.get("id") not in running_ids]
+                self.queue = running_items + restored_q
+            else:
+                self.queue = nxt["queue"]
+            return {
+                "ok": True,
+                "label": nxt["label"],
+                "files": json.loads(json.dumps(self.staged_files)),
+                "queue": json.loads(json.dumps(self.queue)),
+                "can_undo": len(self._undo_stack) > 0,
+            }
+
     # ------------------------------------------------------------------
     # File staging & Batch Queue APIs
     # ------------------------------------------------------------------
@@ -156,6 +228,7 @@ class Course2NotionAPI:
             elif p.is_file() and not p.name.startswith("~$"):
                 expanded.append(p)
 
+        new_entries: List[Dict[str, Any]] = []
         for p in expanded:
             kind = _classify_path(p)
             if kind is None:
@@ -168,7 +241,7 @@ class Course2NotionAPI:
                 size = p.stat().st_size
             except OSError:
                 size = 0
-            self.staged_files.append(
+            new_entries.append(
                 {
                     "path": sp,
                     "name": p.name,
@@ -180,14 +253,22 @@ class Course2NotionAPI:
             existing.add(sp)
             added += 1
 
+        if new_entries:
+            self._push_undo(f"添加 {len(new_entries)} 个文件")
+            self.staged_files.extend(new_entries)
+
         return {"files": self.staged_files, "added": added, "skipped": skipped}
 
     def remove_file(self, path: str) -> List[Dict[str, Any]]:
-        self.staged_files = [f for f in self.staged_files if f["path"] != path]
+        if any(f["path"] == path for f in self.staged_files):
+            self._push_undo(f"移除 {Path(path).name}")
+            self.staged_files = [f for f in self.staged_files if f["path"] != path]
         return self.staged_files
 
     def clear_files(self) -> List[Dict[str, Any]]:
-        self.staged_files = []
+        if self.staged_files:
+            self._push_undo(f"清空 {len(self.staged_files)} 个待选文件")
+            self.staged_files = []
         return self.staged_files
 
     def get_staged_files(self) -> List[Dict[str, Any]]:
@@ -289,6 +370,7 @@ class Course2NotionAPI:
                     }
                 )
 
+        self._push_undo(f"加入 {len(created)} 个任务到队列")
         with self._lock:
             self.queue.extend(created)
         self.staged_files = []
@@ -299,13 +381,17 @@ class Course2NotionAPI:
             return json.loads(json.dumps(self.queue))
 
     def remove_queue_item(self, task_id: str) -> List[Dict[str, Any]]:
-        with self._lock:
-            self.queue = [q for q in self.queue if not (q["id"] == task_id and q["status"] != "running")]
+        if any(q["id"] == task_id and q["status"] != "running" for q in self.queue):
+            self._push_undo("移出队列任务")
+            with self._lock:
+                self.queue = [q for q in self.queue if not (q["id"] == task_id and q["status"] != "running")]
         return self.get_queue()
 
     def clear_finished_queue(self) -> List[Dict[str, Any]]:
-        with self._lock:
-            self.queue = [q for q in self.queue if q["status"] in ("pending", "running")]
+        if any(q["status"] not in ("pending", "running") for q in self.queue):
+            self._push_undo("清理已完成队列")
+            with self._lock:
+                self.queue = [q for q in self.queue if q["status"] in ("pending", "running")]
         return self.get_queue()
 
     def start_job(
@@ -1142,7 +1228,10 @@ HTML_UI = r"""<!DOCTYPE html>
             <option value="generic">🗣️ 通用模式（说话人 A / B）</option>
           </select>
         </div>
-        <button class="btn btn-ghost hidden" id="btnClear" onclick="clearFiles()">清空待选</button>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button class="btn btn-secondary btn-xs" id="btnUndo" onclick="undoAction()" title="快捷键 ⌘Z">↩️ 撤销 (⌘Z)</button>
+          <button class="btn btn-ghost hidden" id="btnClear" onclick="clearFiles()">清空待选</button>
+        </div>
       </div>
 
       <div class="staged-list" id="stagedList"></div>
@@ -1644,8 +1733,35 @@ HTML_UI = r"""<!DOCTYPE html>
     renderStaged(res.files);
     showToast(res.ok ? res.message : ('定位失败：' + res.error));
   }
-  async function removeFile(p) { renderStaged(await window.pywebview.api.remove_file(p)); }
-  async function clearFiles() { renderStaged(await window.pywebview.api.clear_files()); }
+  async function removeFile(p) { renderStaged(await window.pywebview.api.remove_file(p)); showToast('已移除文件（按 ⌘Z 可撤销）'); }
+  async function clearFiles() { renderStaged(await window.pywebview.api.clear_files()); showToast('已清空待选列表（按 ⌘Z 可撤销）'); }
+
+  async function undoAction() {
+    const res = await window.pywebview.api.undo_action();
+    if (!res.ok) return showToast(res.error);
+    renderStaged(res.files);
+    renderQueue(res.queue);
+    showToast(`↩️ 已撤销：${res.label}`);
+  }
+
+  async function redoAction() {
+    const res = await window.pywebview.api.redo_action();
+    if (!res.ok) return showToast(res.error);
+    renderStaged(res.files);
+    renderQueue(res.queue);
+    showToast(`↪️ 已重做：${res.label}`);
+  }
+
+  // Global Cmd+Z (Undo) & Cmd+Shift+Z (Redo), keeping native text input undo intact
+  document.addEventListener('keydown', (e) => {
+    const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea') return;
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) redoAction();
+      else undoAction();
+    }
+  });
 
   async function enqueueStaged() {
     const res = await window.pywebview.api.enqueue_staged(
