@@ -686,6 +686,79 @@ class Course2NotionAPI:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def export_prompt_template(self, out_dir: str, skill_id: str) -> Dict[str, Any]:
+        """Render the chosen Skill into 03_chatgpt_prompt.md inside out_dir (zero LLM API cost)."""
+        try:
+            from skills import get_skill_by_id
+
+            self.settings = Settings.load()
+            folder = Path(out_dir)
+            if not folder.exists():
+                return {"ok": False, "error": "输出目录不存在"}
+            skill = get_skill_by_id(skill_id)
+            template = (skill or {}).get("content", "").strip()
+            if not template:
+                return {"ok": False, "error": "所选 Skill 内容为空"}
+
+            st = load_json(folder / "status.json")
+            stats = st.get("stats", {})
+            lesson_name = st.get("lesson_name") or folder.name
+            duration = stats.get("duration_human") or "未知"
+            docx_c = int(stats.get("docx_chars") or 0)
+            ear_c = int(stats.get("ear_chars") or 0)
+            eye_c = int(stats.get("eye_chars") or 0)
+            merged_c = int(stats.get("merged_chars") or 0)
+            split_parts = stats.get("split_parts") or []
+
+            file_lines = [
+                "- `00_teacher_docx.md`（讲义原稿解析）",
+                "- `01_ear_transcript.md`（音频逐字稿）",
+                "- `02_eye_visual.md`（画面 PPT / 板书记录）",
+                "- `04_merged_pack.md`（三源融合合集）",
+            ]
+            for sp in split_parts:
+                file_lines.append(f"- `{sp}`（自动切分分段）")
+
+            if split_parts:
+                p_names = "、".join(f"`{sp}`" for sp in split_parts)
+                split_notice = (
+                    f"> ⚠️ **超长内容分轮发送提醒**：本课合并材料共 **{merged_c:,} 字**，"
+                    f"已切分为 **{len(split_parts)} 个分段**（{p_names}），请按顺序分轮发给 AI 后再统一生成笔记。"
+                )
+            else:
+                split_notice = f"> ✅ **单轮直发提示**：本课合并材料共 **{merged_c:,} 字**，可直接与本提示词一次性发给 AI。"
+
+            rendered = template
+            if "{{SPLIT_NOTICE}}" not in rendered:
+                rendered = (
+                    f"{split_notice}\n\n"
+                    f"> 本课：`{lesson_name}` | 时长：`{duration}` | "
+                    f"字数：讲义 {docx_c:,} / 耳朵 {ear_c:,} / 眼睛 {eye_c:,} / 合计 {merged_c:,}\n\n---\n\n"
+                    + rendered
+                )
+            for k, v in {
+                "{{SPLIT_NOTICE}}": split_notice,
+                "{{LESSON_NAME}}": lesson_name,
+                "{{DURATION}}": duration,
+                "{{DOCX_CHARS}}": f"{docx_c:,}",
+                "{{EAR_CHARS}}": f"{ear_c:,}",
+                "{{EYE_CHARS}}": f"{eye_c:,}",
+                "{{TOTAL_CHARS}}": f"{merged_c:,}",
+                "{{FILE_LIST}}": "\n".join(file_lines),
+            }.items():
+                rendered = rendered.replace(k, v)
+
+            out_prompt = folder / "03_chatgpt_prompt.md"
+            out_prompt.write_text(rendered + "\n", encoding="utf-8")
+            return {
+                "ok": True,
+                "path": str(out_prompt),
+                "skill_name": skill.get("name", ""),
+                "chars": len(rendered),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     # ------------------------------------------------------------------
     # Note Skills Hub APIs
     # ------------------------------------------------------------------
@@ -1920,8 +1993,9 @@ HTML_UI = r"""<!DOCTYPE html>
           <div class="llm-panel">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
               <strong style="font-size:12.5px;">✨ 选择笔记 Skill + 多模型一键直出（勾选多个自动并排对比）</strong>
-              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-                <select id="histSkill-${idx}" style="border:1px solid var(--border); border-radius:8px; padding:5px 8px; font-size:11.5px; background:white; max-width:240px;">${skillOptsHtml}</select>
+              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                <select id="histSkill-${idx}" style="border:1px solid var(--border); border-radius:8px; padding:5px 8px; font-size:11.5px; background:white; max-width:220px;">${skillOptsHtml}</select>
+                <button class="btn btn-secondary btn-xs" onclick="exportPromptOnly(${idx}, '${escJs(entry.path)}')" title="仅将所选 Skill 渲染为 03_chatgpt_prompt.md 写入该文件夹（零 API 消耗）">📝 导出提示词模板</button>
                 <button class="btn btn-primary btn-xs" id="btnGen-${idx}" onclick="runMultiModel(${idx}, '${escJs(entry.path)}', '${escJs(entry.name)}')">⚡ 一键生成 / 对比</button>
               </div>
             </div>
@@ -1930,6 +2004,14 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
       `;
     }).join('');
+  }
+
+  async function exportPromptOnly(idx, outDir) {
+    const skillId = (document.getElementById(`histSkill-${idx}`) || {}).value || '';
+    const res = await window.pywebview.api.export_prompt_template(outDir, skillId);
+    if (!res.ok) return showToast('❌ ' + res.error);
+    showToast(`✅ 已导出 03_chatgpt_prompt.md 到文件夹（${res.chars.toLocaleString()} 字，零 API 消耗）`);
+    refreshHistory();
   }
 
   async function runMultiModel(idx, outDir, lessonTitle) {
