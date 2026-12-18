@@ -122,82 +122,86 @@ def build_delivery_package(
     elif parts_dir.exists():
         shutil.rmtree(parts_dir)
 
-    # 6. Render 03_chatgpt_prompt.md from selected Note Skill (or prompts/notion_b1_prompt.md fallback)
-    chosen_skill_id = skill_id or getattr(settings, "default_skill_id", "") or ""
-    template = ""
-    try:
-        from skills import get_skill_by_id
-
-        skill = get_skill_by_id(chosen_skill_id)
-        if skill and skill.get("content"):
-            template = skill["content"]
-    except Exception:
+    # 6. Render 03_chatgpt_prompt.md (skipped cleanly when skill_id == "none" for pure transcription)
+    chosen_skill_id = skill_id if skill_id is not None else (getattr(settings, "default_skill_id", "") or "")
+    out_prompt = out_dir / "03_chatgpt_prompt.md"
+    if chosen_skill_id == "none":
+        if out_prompt.exists():
+            out_prompt.unlink()
+    else:
         template = ""
+        try:
+            from skills import get_skill_by_id
 
-    if not template:
-        template_path = settings.prompts_dir / "notion_b1_prompt.md"
-        if template_path.exists():
-            template = template_path.read_text(encoding="utf-8")
+            skill = get_skill_by_id(chosen_skill_id)
+            if skill and skill.get("content"):
+                template = skill["content"]
+        except Exception:
+            template = ""
+
+        if not template:
+            template_path = settings.prompts_dir / "notion_b1_prompt.md"
+            if template_path.exists():
+                template = template_path.read_text(encoding="utf-8")
+            else:
+                template = (
+                    "{{SPLIT_NOTICE}}\n\n"
+                    "# 课程笔记整理指令\n\n"
+                    "- 课程名称：{{LESSON_NAME}}\n"
+                    "- 课程时长：{{DURATION}}\n"
+                    "- 字数统计：讲义 {{DOCX_CHARS}} / 耳朵 {{EAR_CHARS}} / 眼睛 {{EYE_CHARS}} / 合计 {{TOTAL_CHARS}}\n\n"
+                    "请结合以下文件生成结构化 Notion 复习笔记：\n{{FILE_LIST}}\n"
+                )
+
+        file_list_lines = [
+            "- `00_teacher_docx.md`（老师随堂讲义原稿，拼写与教材原句最高基准）",
+            "- `01_ear_transcript.md`（音频逐字稿，中德英混说讲解与考点提示）",
+            "- `02_eye_visual.md`（纯画面 PPT / 教材 / 语法表 / 红笔标注）",
+            "- `04_merged_pack.md`（以上三份材料的单文件合集）",
+        ]
+        if part_files:
+            for pf in part_files:
+                file_list_lines.append(f"- `parts/{pf.name}`（超长自动切分版）")
+
+        if part_files:
+            part_names = "、".join(f"`parts/{p.name}`" for p in part_files)
+            split_notice = (
+                f"> ⚠️ **超长内容分轮发送提醒**：本课合并材料总字数为 **{len(merged_text):,} 字**，"
+                f"已超过 `{settings.max_merged_chars:,}` 字阈值，系统已在 `parts/` 目录自动切分为 "
+                f"**{len(part_files)} 个分段**（{part_names}）。\n"
+                f"> 请按以下两步/分轮方式发送给 ChatGPT：\n"
+                f"> 1. 先发送本提示词 + `parts/part1.md`，并在末尾注明“这是第 1/{len(part_files)} 部分，请先接收并记住内容，等我发完最后一部分再统一输出完整 Notion 笔记”。\n"
+                f"> 2. 依次发送剩余分段，最后发送 `parts/part{len(part_files)}.md` 并指令“材料已全部发送完毕，请现在按模板输出完整笔记”。"
+            )
         else:
-            template = (
-                "{{SPLIT_NOTICE}}\n\n"
-                "# 课程笔记整理指令\n\n"
-                "- 课程名称：{{LESSON_NAME}}\n"
-                "- 课程时长：{{DURATION}}\n"
-                "- 字数统计：讲义 {{DOCX_CHARS}} / 耳朵 {{EAR_CHARS}} / 眼睛 {{EYE_CHARS}} / 合计 {{TOTAL_CHARS}}\n\n"
-                "请结合以下文件生成结构化 Notion 复习笔记：\n{{FILE_LIST}}\n"
+            split_notice = (
+                f"> ✅ **单轮直发提示**：本课合并材料总字数为 **{len(merged_text):,} 字**"
+                f"（未超过 {settings.max_merged_chars:,} 字），可直接将本提示词与 `04_merged_pack.md`（或三份独立文件）一次性发给 ChatGPT。"
             )
 
-    file_list_lines = [
-        "- `00_teacher_docx.md`（老师随堂讲义原稿，拼写与教材原句最高基准）",
-        "- `01_ear_transcript.md`（音频逐字稿，中德英混说讲解与考点提示）",
-        "- `02_eye_visual.md`（纯画面 PPT / 教材 / 语法表 / 红笔标注）",
-        "- `04_merged_pack.md`（以上三份材料的单文件合集）",
-    ]
-    if part_files:
-        for pf in part_files:
-            file_list_lines.append(f"- `parts/{pf.name}`（超长自动切分版）")
+        replacements = {
+            "{{SPLIT_NOTICE}}": split_notice,
+            "{{LESSON_NAME}}": lesson_name,
+            "{{DURATION}}": format_duration_human(total_duration),
+            "{{DOCX_CHARS}}": f"{len(docx_text):,}",
+            "{{EAR_CHARS}}": f"{len(ear_text):,}",
+            "{{EYE_CHARS}}": f"{len(eye_text):,}",
+            "{{TOTAL_CHARS}}": f"{len(merged_text):,}",
+            "{{FILE_LIST}}": "\n".join(file_list_lines),
+        }
+        rendered_prompt = template
+        if "{{SPLIT_NOTICE}}" not in rendered_prompt:
+            rendered_prompt = (
+                f"{split_notice}\n\n"
+                f"> 本课：`{lesson_name}` | 时长：`{format_duration_human(total_duration)}` | "
+                f"字数：讲义 {len(docx_text):,} / 耳朵 {len(ear_text):,} / 眼睛 {len(eye_text):,} / 合计 {len(merged_text):,}\n\n"
+                f"---\n\n"
+                + rendered_prompt
+            )
+        for key, val in replacements.items():
+            rendered_prompt = rendered_prompt.replace(key, val)
 
-    if part_files:
-        part_names = "、".join(f"`parts/{p.name}`" for p in part_files)
-        split_notice = (
-            f"> ⚠️ **超长内容分轮发送提醒**：本课合并材料总字数为 **{len(merged_text):,} 字**，"
-            f"已超过 `{settings.max_merged_chars:,}` 字阈值，系统已在 `parts/` 目录自动切分为 "
-            f"**{len(part_files)} 个分段**（{part_names}）。\n"
-            f"> 请按以下两步/分轮方式发送给 ChatGPT：\n"
-            f"> 1. 先发送本提示词 + `parts/part1.md`，并在末尾注明“这是第 1/{len(part_files)} 部分，请先接收并记住内容，等我发完最后一部分再统一输出完整 Notion 笔记”。\n"
-            f"> 2. 依次发送剩余分段，最后发送 `parts/part{len(part_files)}.md` 并指令“材料已全部发送完毕，请现在按模板输出完整笔记”。"
-        )
-    else:
-        split_notice = (
-            f"> ✅ **单轮直发提示**：本课合并材料总字数为 **{len(merged_text):,} 字**"
-            f"（未超过 {settings.max_merged_chars:,} 字），可直接将本提示词与 `04_merged_pack.md`（或三份独立文件）一次性发给 ChatGPT。"
-        )
-
-    replacements = {
-        "{{SPLIT_NOTICE}}": split_notice,
-        "{{LESSON_NAME}}": lesson_name,
-        "{{DURATION}}": format_duration_human(total_duration),
-        "{{DOCX_CHARS}}": f"{len(docx_text):,}",
-        "{{EAR_CHARS}}": f"{len(ear_text):,}",
-        "{{EYE_CHARS}}": f"{len(eye_text):,}",
-        "{{TOTAL_CHARS}}": f"{len(merged_text):,}",
-        "{{FILE_LIST}}": "\n".join(file_list_lines),
-    }
-    rendered_prompt = template
-    if "{{SPLIT_NOTICE}}" not in rendered_prompt:
-        rendered_prompt = (
-            f"{split_notice}\n\n"
-            f"> 本课：`{lesson_name}` | 时长：`{format_duration_human(total_duration)}` | "
-            f"字数：讲义 {len(docx_text):,} / 耳朵 {len(ear_text):,} / 眼睛 {len(eye_text):,} / 合计 {len(merged_text):,}\n\n"
-            f"---\n\n"
-            + rendered_prompt
-        )
-    for key, val in replacements.items():
-        rendered_prompt = rendered_prompt.replace(key, val)
-
-    out_prompt = out_dir / "03_chatgpt_prompt.md"
-    out_prompt.write_text(rendered_prompt, encoding="utf-8")
+        out_prompt.write_text(rendered_prompt, encoding="utf-8")
 
     # 7. Write status.json into output directory
     final_status = {

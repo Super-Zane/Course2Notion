@@ -1467,12 +1467,14 @@ HTML_UI = r"""<!DOCTYPE html>
     cachedSkills = res.skills || [];
     defaultSkillId = res.default_skill_id || (cachedSkills[0] ? cachedSkills[0].id : '');
 
-    // Populate work dropdown
+    // Populate work dropdown (includes "Pure Transcription / No Skill" mode!)
     const workSel = document.getElementById('workSkillSelect');
     if (workSel) {
       const cur = workSel.value || defaultSkillId;
-      workSel.innerHTML = cachedSkills.map(s => `<option value="${esc(s.id)}">${esc(s.icon || '📝')} ${esc(s.name)}</option>`).join('');
-      if (cur && cachedSkills.some(s => s.id === cur)) workSel.value = cur;
+      const noneOpt = '<option value="none">🚫 仅纯转录（不附带 Skill 提示词）</option>';
+      workSel.innerHTML = noneOpt + cachedSkills.map(s => `<option value="${esc(s.id)}">${esc(s.icon || '📝')} ${esc(s.name)}</option>`).join('');
+      if (cur === 'none') workSel.value = 'none';
+      else if (cur && cachedSkills.some(s => s.id === cur)) workSel.value = cur;
       else if (defaultSkillId) workSel.value = defaultSkillId;
     }
 
