@@ -30,7 +30,6 @@ from doc_parser import parse_materials_to_markdown
 from ear_transcriber import transcribe_ear
 from exporter import build_delivery_package
 from eye_analyzer import analyze_eye
-from icloud_locator import locate_icloud_test_files
 from media_processor import load_cached_manifest, process_audio_only, process_media
 from note_synthesizer import list_available_llm_targets, synthesize_notes_multi
 from notion_sync import push_markdown_to_notion
@@ -289,24 +288,6 @@ class Course2NotionAPI:
         if not result:
             return {"files": self.staged_files, "added": 0, "skipped": []}
         return self.add_paths(list(result))
-
-    def load_icloud_course(self) -> Dict[str, Any]:
-        try:
-            self.settings = Settings.load()
-            loc = locate_icloud_test_files(
-                icloud_root=self.settings.icloud_root,
-                custom_subpath=self.settings.icloud_target_subpath,
-                download=True,
-            )
-            paths = [str(loc.video_path)]
-            if loc.docx_path is not None:
-                paths.append(str(loc.docx_path))
-            res = self.add_paths(paths)
-            res["ok"] = True
-            res["message"] = f"已加载 iCloud 课程：{loc.video_path.name}"
-            return res
-        except Exception as exc:
-            return {"ok": False, "error": str(exc), "files": self.staged_files}
 
     def enqueue_staged(
         self,
@@ -1219,10 +1200,9 @@ HTML_UI = r"""<!DOCTYPE html>
       <div class="quick-bar">
         <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
           <button class="btn btn-secondary" onclick="pickFiles()">＋ 添加文件</button>
-          <button class="btn btn-secondary" onclick="loadICloud()">☁️ 加载 iCloud 课程</button>
           <select id="workSkillSelect" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text); max-width:260px;" title="选择本次输出提示词所用的笔记 Skill"></select>
           <select id="workSceneMode" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text);" title="选择说话人角色场景模式">
-            <option value="course">🎓 课堂模式（老师 / 我）</option>
+            <option value="course">🎓 课堂模式（老师 / 学生）</option>
             <option value="meeting">💼 会议模式（主讲 / 参会者）</option>
             <option value="interview">🎙️ 访谈模式（嘉宾 / 主持人）</option>
             <option value="generic">🗣️ 通用模式（说话人 A / B）</option>
@@ -1327,7 +1307,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <div class="form-grid">
           <div class="form-field">
             <label>Skill 名称</label>
-            <input type="text" id="skillName" placeholder="例如：我的德语 B1 冲刺笔记 Skill" />
+            <input type="text" id="skillName" placeholder="例如：语言备考精讲笔记 / 技术实战笔记" />
           </div>
           <div class="form-field">
             <label>图标 Emoji</label>
@@ -1572,7 +1552,7 @@ HTML_UI = r"""<!DOCTYPE html>
     if (!listBox) return;
     listBox.innerHTML = cachedSkills.map(s => {
       const isDef = s.id === defaultSkillId;
-      const badge = s.builtin ? '<span class="kind-tag q-pending">内置模板</span>' : '<span class="kind-tag kind-doc">我的自定义</span>';
+      const badge = s.builtin ? '<span class="kind-tag q-pending">内置模板</span>' : '<span class="kind-tag kind-doc">自定义</span>';
       const defTag = isDef ? '<span class="kind-tag kind-video">⭐ 当前默认</span>' : '';
       return `
         <div class="file-row" style="align-items:flex-start;">
@@ -1726,12 +1706,6 @@ HTML_UI = r"""<!DOCTYPE html>
     const res = await window.pywebview.api.pick_files();
     renderStaged(res.files);
     if (res.added) showToast(`已添加 ${res.added} 个文件`);
-  }
-  async function loadICloud() {
-    showToast('正在定位 iCloud 课程...');
-    const res = await window.pywebview.api.load_icloud_course();
-    renderStaged(res.files);
-    showToast(res.ok ? res.message : ('定位失败：' + res.error));
   }
   async function removeFile(p) { renderStaged(await window.pywebview.api.remove_file(p)); showToast('已移除文件（按 ⌘Z 可撤销）'); }
   async function clearFiles() { renderStaged(await window.pywebview.api.clear_files()); showToast('已清空待选列表（按 ⌘Z 可撤销）'); }
