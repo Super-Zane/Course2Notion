@@ -295,6 +295,7 @@ class Course2NotionAPI:
         keep_tmp: bool = False,
         skill_id: str = "",
         diarization_mode: str = "",
+        auto_synthesize: bool = False,
     ) -> Dict[str, Any]:
         """Convert staged files into 1 or more batch queue tasks (1 task per video/audio)."""
         videos = [f["path"] for f in self.staged_files if f["kind"] == "video"]
@@ -321,6 +322,7 @@ class Course2NotionAPI:
                     "keep_tmp": bool(keep_tmp),
                     "skill_id": skill_id or self.settings.default_skill_id,
                     "diarization_mode": diarization_mode or self.settings.diarization_mode,
+                    "auto_synthesize": bool(auto_synthesize),
                     "status": "pending",
                     "progress": 0,
                     "output_dir": "",
@@ -344,6 +346,7 @@ class Course2NotionAPI:
                         "keep_tmp": bool(keep_tmp),
                         "skill_id": skill_id or self.settings.default_skill_id,
                     "diarization_mode": diarization_mode or self.settings.diarization_mode,
+                    "auto_synthesize": bool(auto_synthesize),
                         "status": "pending",
                         "progress": 0,
                         "output_dir": "",
@@ -381,6 +384,7 @@ class Course2NotionAPI:
         keep_tmp: bool = False,
         skill_id: str = "",
         diarization_mode: str = "",
+        auto_synthesize: bool = False,
     ) -> Dict[str, Any]:
         """Enqueue staged files (if any) and start processing the batch queue."""
         self.settings = Settings.load()
@@ -397,6 +401,7 @@ class Course2NotionAPI:
                 keep_tmp=keep_tmp,
                 skill_id=skill_id,
                 diarization_mode=diarization_mode,
+                auto_synthesize=auto_synthesize,
             )
             if not enq.get("ok"):
                 return enq
@@ -603,6 +608,26 @@ class Course2NotionAPI:
                 keep_tmp=keep_tmp,
                 skill_id=task.get("skill_id") or self.settings.default_skill_id,
             )
+            # Optional: auto-synthesize final Notion note when user enabled it with a Skill
+            chosen_skill = task.get("skill_id") or ""
+            if task.get("auto_synthesize") and chosen_skill and chosen_skill != "none":
+                targets = [t for t in list_available_llm_targets(self.settings) if t.get("configured")]
+                if targets:
+                    self._set_job(
+                        progress=97,
+                        headline=f"[{lesson_name}] 正在调用 {targets[0]['label']} 直出最终笔记...",
+                    )
+                    self._log(f"✨ 正在调用 {targets[0]['label']} 直接生成转化后的笔记文件...")
+                    try:
+                        synthesize_notes_multi(
+                            target_ids=[targets[0]["id"]],
+                            out_dir=out_dir,
+                            settings=self.settings,
+                            skill_id=chosen_skill,
+                        )
+                        self._log("✅ 转化后的最终笔记文件已生成！")
+                    except Exception as syn_exc:
+                        self._log(f"⚠️ 自动直出笔记失败（原始转录文件已完整保存）：{syn_exc}")
             self._set_stage("export", "done")
             deliverables = self._scan_deliverables(out_dir)
             self._update_queue_item(task_id, status="done", progress=100, output_dir=str(out_dir))
@@ -1200,7 +1225,7 @@ HTML_UI = r"""<!DOCTYPE html>
       <div class="quick-bar">
         <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
           <button class="btn btn-secondary" onclick="pickFiles()">＋ 添加文件</button>
-          <select id="workSkillSelect" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text); max-width:260px;" title="选择本次输出提示词所用的笔记 Skill"></select>
+          <select id="workSkillSelect" onchange="updateSkillHint()" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text); max-width:260px;" title="选择本次输出提示词所用的笔记 Skill"></select>
           <select id="workSceneMode" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text);" title="选择说话人角色场景模式">
             <option value="course">🎓 课堂模式（老师 / 学生）</option>
             <option value="meeting">💼 会议模式（主讲 / 参会者）</option>
@@ -1212,6 +1237,13 @@ HTML_UI = r"""<!DOCTYPE html>
           <button class="btn btn-secondary btn-xs" id="btnUndo" onclick="undoAction()" title="快捷键 ⌘Z">↩️ 撤销 (⌘Z)</button>
           <button class="btn btn-ghost hidden" id="btnClear" onclick="clearFiles()">清空待选</button>
         </div>
+      </div>
+
+      <div id="skillHintBar" style="margin-top:10px; padding:8px 12px; border-radius:10px; font-size:12px; line-height:1.5; background:rgba(15,23,42,0.035); color:var(--muted); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+        <span id="skillHintText">💡 纯转录模式：仅输出原始三源文字稿与合并包，不调用笔记大模型，零额外 API 消耗。</span>
+        <label id="autoSynWrap" class="hidden" style="display:inline-flex; align-items:center; gap:5px; cursor:pointer; font-weight:600; color:#b45309;">
+          <input type="checkbox" id="chkAutoSyn" checked /> 转录后直接生成转化后的笔记文件（消耗额外 API 额度）
+        </label>
       </div>
 
       <div class="staged-list" id="stagedList"></div>
@@ -1545,6 +1577,7 @@ HTML_UI = r"""<!DOCTYPE html>
       if (cur === 'none') workSel.value = 'none';
       else if (cur && cachedSkills.some(s => s.id === cur)) workSel.value = cur;
       else if (defaultSkillId) workSel.value = defaultSkillId;
+      updateSkillHint();
     }
 
     // Render Skills management list
@@ -1737,12 +1770,34 @@ HTML_UI = r"""<!DOCTYPE html>
     }
   });
 
+  function updateSkillHint() {
+    const sel = document.getElementById('workSkillSelect');
+    const bar = document.getElementById('skillHintBar');
+    const txt = document.getElementById('skillHintText');
+    const wrap = document.getElementById('autoSynWrap');
+    if (!sel || !bar || !txt || !wrap) return;
+    if (sel.value === 'none') {
+      bar.style.background = 'rgba(15, 23, 42, 0.035)';
+      txt.style.color = 'var(--muted)';
+      txt.textContent = '💡 纯转录模式：仅输出原始文字稿与合并包，不调用笔记大模型，零额外 API 消耗。';
+      wrap.classList.add('hidden');
+    } else {
+      bar.style.background = 'rgba(245, 158, 11, 0.11)';
+      txt.style.color = '#92400e';
+      txt.textContent = '⚠️ 提示：附带 Skill 提示词并在转录后直接生成转化后的笔记文件，会额外调用云端大模型，可能消耗更多 API 额度（只需原始文字稿请选择「🚫 仅纯转录」）。';
+      wrap.classList.remove('hidden');
+    }
+  }
+
   async function enqueueStaged() {
+    const skillVal = document.getElementById('workSkillSelect').value || '';
+    const autoSyn = skillVal !== 'none' && document.getElementById('chkAutoSyn').checked;
     const res = await window.pywebview.api.enqueue_staged(
       document.getElementById('chkForce').checked,
       document.getElementById('chkKeepTmp').checked,
-      document.getElementById('workSkillSelect').value || '',
-      document.getElementById('workSceneMode').value || 'course'
+      skillVal,
+      document.getElementById('workSceneMode').value || 'course',
+      autoSyn
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged([]);
@@ -1754,11 +1809,14 @@ HTML_UI = r"""<!DOCTYPE html>
   async function clearFinishedQueue() { renderQueue(await window.pywebview.api.clear_finished_queue()); }
 
   async function startJob() {
+    const skillVal = document.getElementById('workSkillSelect').value || '';
+    const autoSyn = skillVal !== 'none' && document.getElementById('chkAutoSyn').checked;
     const res = await window.pywebview.api.start_job(
       document.getElementById('chkForce').checked,
       document.getElementById('chkKeepTmp').checked,
-      document.getElementById('workSkillSelect').value || '',
-      document.getElementById('workSceneMode').value || 'course'
+      skillVal,
+      document.getElementById('workSceneMode').value || 'course',
+      autoSyn
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged(await window.pywebview.api.get_staged_files());
