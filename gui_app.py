@@ -1239,11 +1239,8 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div id="skillHintBar" style="margin-top:10px; padding:8px 12px; border-radius:10px; font-size:12px; line-height:1.5; background:rgba(15,23,42,0.035); color:var(--muted); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
-        <span id="skillHintText">💡 纯转录模式：仅输出原始三源文字稿与合并包，不调用笔记大模型，零额外 API 消耗。</span>
-        <label id="autoSynWrap" class="hidden" style="display:inline-flex; align-items:center; gap:5px; cursor:pointer; font-weight:600; color:#b45309;">
-          <input type="checkbox" id="chkAutoSyn" checked /> 转录后直接生成转化后的笔记文件（消耗额外 API 额度）
-        </label>
+      <div id="skillHintBar" style="margin-top:10px; padding:7px 12px; border-radius:10px; font-size:12px; line-height:1.45; background:rgba(15,23,42,0.035); border:1px solid rgba(15,23,42,0.06); color:var(--muted);">
+        <span id="skillHintText">纯转录模式：仅输出原始文字稿与合并包，不调用笔记大模型，零额外 API 消耗。</span>
       </div>
 
       <div class="staged-list" id="stagedList"></div>
@@ -1774,24 +1771,23 @@ HTML_UI = r"""<!DOCTYPE html>
     const sel = document.getElementById('workSkillSelect');
     const bar = document.getElementById('skillHintBar');
     const txt = document.getElementById('skillHintText');
-    const wrap = document.getElementById('autoSynWrap');
-    if (!sel || !bar || !txt || !wrap) return;
+    if (!sel || !bar || !txt) return;
     if (sel.value === 'none') {
       bar.style.background = 'rgba(15, 23, 42, 0.035)';
+      bar.style.borderColor = 'rgba(15, 23, 42, 0.06)';
       txt.style.color = 'var(--muted)';
-      txt.textContent = '💡 纯转录模式：仅输出原始文字稿与合并包，不调用笔记大模型，零额外 API 消耗。';
-      wrap.classList.add('hidden');
+      txt.textContent = '纯转录模式：仅输出原始文字稿与合并包，不调用笔记大模型，零额外 API 消耗。';
     } else {
-      bar.style.background = 'rgba(245, 158, 11, 0.11)';
-      txt.style.color = '#92400e';
-      txt.textContent = '⚠️ 提示：附带 Skill 提示词并在转录后直接生成转化后的笔记文件，会额外调用云端大模型，可能消耗更多 API 额度（只需原始文字稿请选择「🚫 仅纯转录」）。';
-      wrap.classList.remove('hidden');
+      bar.style.background = 'rgba(79, 70, 229, 0.055)';
+      bar.style.borderColor = 'rgba(79, 70, 229, 0.14)';
+      txt.style.color = '#4338ca';
+      txt.textContent = '✨ 已附带笔记 Skill：转录完成后将直接调用云端大模型生成转化后的笔记文件（会额外消耗 API 额度）；只需原始文字稿可切回「仅纯转录」。';
     }
   }
 
   async function enqueueStaged() {
     const skillVal = document.getElementById('workSkillSelect').value || '';
-    const autoSyn = skillVal !== 'none' && document.getElementById('chkAutoSyn').checked;
+    const autoSyn = skillVal !== 'none';
     const res = await window.pywebview.api.enqueue_staged(
       document.getElementById('chkForce').checked,
       document.getElementById('chkKeepTmp').checked,
@@ -1810,7 +1806,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
   async function startJob() {
     const skillVal = document.getElementById('workSkillSelect').value || '';
-    const autoSyn = skillVal !== 'none' && document.getElementById('chkAutoSyn').checked;
+    const autoSyn = skillVal !== 'none';
     const res = await window.pywebview.api.start_job(
       document.getElementById('chkForce').checked,
       document.getElementById('chkKeepTmp').checked,
