@@ -692,7 +692,7 @@ class Course2NotionAPI:
     def get_skills(self) -> Dict[str, Any]:
         self.settings = Settings.load()
         skills = list_all_skills()
-        default_id = self.settings.default_skill_id or (skills[0]["id"] if skills else "")
+        default_id = self.settings.default_skill_id or "none"
         return {"skills": skills, "default_skill_id": default_id}
 
     def save_skill(self, entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -1563,17 +1563,17 @@ HTML_UI = r"""<!DOCTYPE html>
   async function refreshSkills() {
     const res = await window.pywebview.api.get_skills();
     cachedSkills = res.skills || [];
-    defaultSkillId = res.default_skill_id || (cachedSkills[0] ? cachedSkills[0].id : '');
+    defaultSkillId = res.default_skill_id || 'none';
 
-    // Populate work dropdown (includes "Pure Transcription / No Skill" mode!)
+    // Populate work dropdown (defaults to Pure Transcription / No Skill!)
     const workSel = document.getElementById('workSkillSelect');
     if (workSel) {
-      const cur = workSel.value || defaultSkillId;
+      const cur = workSel.value || defaultSkillId || 'none';
       const noneOpt = '<option value="none">🚫 仅纯转录（不附带 Skill 提示词）</option>';
       workSel.innerHTML = noneOpt + cachedSkills.map(s => `<option value="${esc(s.id)}">${esc(s.icon || '📝')} ${esc(s.name)}</option>`).join('');
       if (cur === 'none') workSel.value = 'none';
       else if (cur && cachedSkills.some(s => s.id === cur)) workSel.value = cur;
-      else if (defaultSkillId) workSel.value = defaultSkillId;
+      else workSel.value = 'none';
       updateSkillHint();
     }
 
