@@ -93,12 +93,14 @@ def _request_notification_authorization() -> bool:
 
 
 def _refresh_notification_settings() -> None:
-    """Read the current authorization status; ask if the user hasn't decided."""
+    """Read the current authorization status without triggering a prompt.
+
+    Requesting permission only happens when the user clicks the in-app
+    "请求通知权限" button, so the macOS prompt appears while the user is
+    actually looking at the app (it can time out if shown while away).
+    """
     try:
-        from UserNotifications import (
-            UNAuthorizationStatusNotDetermined,
-            UNUserNotificationCenter,
-        )
+        from UserNotifications import UNUserNotificationCenter
 
         center = UNUserNotificationCenter.currentNotificationCenter()
 
@@ -108,8 +110,6 @@ def _refresh_notification_settings() -> None:
             except Exception:
                 return
             _NOTIFY_STATE["status"] = status
-            if status == int(UNAuthorizationStatusNotDetermined):
-                _request_notification_authorization()
 
         center.getNotificationSettingsWithCompletionHandler_(_on_settings)
     except Exception:
@@ -1239,6 +1239,7 @@ class Course2NotionAPI:
             self._set_job(status="error", headline=f"任务失败：{task['title']}", error=err_text)
 
     def get_notification_status(self) -> Dict[str, Any]:
+        _refresh_notification_settings()
         status = _NOTIFY_STATE.get("status")
         return {"ok": True, "status": status, "ready": status in (2, 3, 4)}
 
@@ -3052,6 +3053,8 @@ HTML_UI = r"""<!DOCTYPE html>
   const dz = document.getElementById('dropzone');
   ['dragenter', 'dragover'].forEach(e => document.addEventListener(e, ev => { ev.preventDefault(); dz.classList.add('dragover'); }));
   ['dragleave', 'drop'].forEach(e => document.addEventListener(e, ev => { ev.preventDefault(); dz.classList.remove('dragover'); }));
+
+  window.addEventListener('focus', () => { setTimeout(refreshNotificationNotice, 600); });
 
   window.addEventListener('pywebviewready', async () => {
     await refreshSkills();

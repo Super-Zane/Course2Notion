@@ -52,7 +52,7 @@ fi
 cp -R "$PYTHON_APP_SRC" "$PYTHON_APP_DST"
 rm -rf "$PYTHON_APP_DST/Contents/_CodeSignature"
 PY_PLIST="$PYTHON_APP_DST/Contents/Info.plist"
-plutil -replace CFBundleIdentifier -string local.course2notion.app.desktop3 "$PY_PLIST"
+plutil -replace CFBundleIdentifier -string local.course2notion.app.notify "$PY_PLIST"
 plutil -replace CFBundleName -string Course2Notion "$PY_PLIST"
 plutil -replace CFBundleDisplayName -string Course2Notion "$PY_PLIST"
 plutil -replace CFBundleIconFile -string AppIcon.icns "$PY_PLIST"
@@ -170,9 +170,9 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>4.6.0</string>
+  <string>4.6.1</string>
   <key>CFBundleVersion</key>
-  <string>17</string>
+  <string>18</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -209,12 +209,12 @@ echo "✅ 已打包独立版 Course2Notion.app: $APP_PATH"
 
 if [[ "$MAKE_DMG" == "--dmg" ]]; then
   DMG_STAGE="$PROJECT_DIR/work/_dmg_stage"
-  DMG_OUT="$OUT_DIR/Course2Notion-v4.6.0-arm64.dmg"
+  DMG_OUT="$OUT_DIR/Course2Notion-v4.6.1-arm64.dmg"
   rm -rf "$DMG_STAGE" "$DMG_OUT"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_PATH" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "Course2Notion v4.6.0" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  hdiutil create -volname "Course2Notion v4.6.1" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
   rm -rf "$DMG_STAGE"
   echo "💿 已生成 macOS 安装包: $DMG_OUT"
 fi
