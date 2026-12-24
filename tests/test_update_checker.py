@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -118,6 +119,36 @@ class UpdateCheckerTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertTrue(res["already_downloaded"])
         self.assertEqual(res["bytes"], 3)
+
+    def test_swap_helper_script_syntax(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "helper.sh"
+            f.write_text(uc.UPDATE_HELPER_SCRIPT, encoding="utf-8")
+            subprocess.run(["/bin/sh", "-n", str(f)], check=True)
+
+    def test_install_update_refuses_when_tasks_pending(self):
+        api = gui_app.Course2NotionAPI()
+        api.queue = [{"id": "x", "status": "pending"}]
+        res = api.install_update()
+        self.assertFalse(res["ok"])
+        self.assertIn("排队", res["error"])
+
+    def test_install_update_orchestrates_download_stage_helper_and_restart(self):
+        api = gui_app.Course2NotionAPI()
+        api._last_update_info = {"ok": True, "has_update": True, "latest_version": "9.9.9"}
+        fake_timer = MagicMock()
+        with patch.object(gui_app.updater, "download_update_asset", return_value={"ok": True, "path": "/tmp/fake.dmg"}) as dl, \
+             patch.object(gui_app.updater, "prepare_update_staging", return_value={"ok": True, "staging": "/tmp/stage.app"}) as prep, \
+             patch.object(gui_app.updater, "launch_swap_helper", return_value={"ok": True}) as helper, \
+             patch.object(gui_app.threading, "Timer", fake_timer):
+            res = api.install_update()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["version"], "9.9.9")
+        self.assertTrue(dl.called and prep.called and helper.called)
+        self.assertTrue(fake_timer.called)
+        args, kwargs = fake_timer.call_args
+        self.assertEqual(args[0], 1.8)
+        self.assertTrue(callable(args[1]))
 
     def test_api_download_without_check_rechecks(self):
         api = gui_app.Course2NotionAPI()

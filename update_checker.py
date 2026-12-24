@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import plistlib
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
@@ -14,7 +18,7 @@ import httpx
 GITHUB_REPO = "Super-Zane/Course2Notion"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-FALLBACK_VERSION = "4.7.0"
+FALLBACK_VERSION = "4.7.1"
 
 
 def current_version() -> str:
@@ -172,3 +176,127 @@ def download_update_asset(
             pass
         return {"ok": False, "error": f"下载更新包失败：{exc}"}
 
+
+
+# ---- Automatic installation (staging + swap helper) -----------------------
+
+UPDATE_HELPER_SCRIPT = r"""#!/bin/sh
+# Course2Notion self-update helper. Args: PID TARGET STAGING LOG
+PID="$1"
+TARGET="$2"
+STAGING="$3"
+LOG="$4"
+exec >>"$LOG" 2>&1
+echo "=== $(date '+%Y-%m-%d %H:%M:%S') auto update start (pid=$PID) ==="
+echo "target=$TARGET staging=$STAGING"
+while kill -0 "$PID" 2>/dev/null; do
+  sleep 0.3
+done
+sleep 1
+BACKUP="${TARGET}.c2n-update-backup-$$"
+if [ -e "$TARGET" ]; then
+  mv "$TARGET" "$BACKUP" || { echo "backup failed"; exit 1; }
+fi
+if ditto "$STAGING" "$TARGET"; then
+  xattr -dr com.apple.quarantine "$TARGET" >/dev/null 2>&1 || true
+  LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  "$LSREG" -f "$TARGET/Contents/Resources/Python.app" >/dev/null 2>&1 || true
+  "$LSREG" -f "$TARGET" >/dev/null 2>&1 || true
+  open "$TARGET"
+  sleep 3
+  rm -rf "$BACKUP" "$STAGING"
+  echo "=== $(date '+%Y-%m-%d %H:%M:%S') auto update success ==="
+else
+  echo "ditto failed; restoring previous app"
+  rm -rf "$TARGET"
+  [ -d "$BACKUP" ] && mv "$BACKUP" "$TARGET"
+  open "$TARGET"
+  exit 1
+fi
+"""
+
+
+def prepare_update_staging(
+    dmg_path: Path,
+    target_app: Path,
+    expected_version: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Mount the DMG, verify it, and copy the new app next to target_app.
+
+    The target app is not touched here. The returned ``staging`` path is an
+    already-verified copy inside the same directory (so the helper's ditto is
+    fast). On any error the temporary staging copy is removed.
+    """
+    target_app = Path(target_app)
+    dmg_path = Path(dmg_path)
+    if target_app.suffix != ".app" or not (target_app / "Contents" / "Info.plist").exists():
+        return {"ok": False, "error": f"当前不是从 .app 运行，无法自动安装：{target_app}"}
+    if not dmg_path.exists() or dmg_path.stat().st_size < 1024 * 1024:
+        return {"ok": False, "error": f"更新安装包不存在或太小：{dmg_path}"}
+
+    staging = target_app.parent / f".{target_app.name}.c2n-update-{os.getpid()}.app"
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    mount_dir = Path(tempfile.mkdtemp(prefix="c2n-update-mount-"))
+    attached = False
+    try:
+        attach = subprocess.run(
+            ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount_dir), str(dmg_path)],
+            capture_output=True, text=True, timeout=120,
+        )
+        if attach.returncode != 0:
+            return {"ok": False, "error": "无法挂载更新 DMG：" + (attach.stderr.strip() or attach.stdout.strip())[-300:]}
+        attached = True
+        src_app = mount_dir / "Course2Notion.app"
+        if not src_app.exists():
+            return {"ok": False, "error": "更新 DMG 里没有找到 Course2Notion.app"}
+        copied = subprocess.run(
+            ["ditto", str(src_app), str(staging)],
+            capture_output=True, text=True, timeout=300,
+        )
+        if copied.returncode != 0:
+            return {"ok": False, "error": "复制新版本失败：" + (copied.stderr.strip() or copied.stdout.strip())[-300:]}
+        try:
+            new_info = plistlib.loads((staging / "Contents" / "Info.plist").read_bytes())
+            found_version = str(new_info.get("CFBundleShortVersionString") or "")
+        except Exception as exc:
+            return {"ok": False, "error": f"无法读取新版本 Info.plist：{exc}"}
+        if expected_version and version_tuple(found_version) != version_tuple(expected_version):
+            return {"ok": False, "error": f"安装包版本不匹配：期望 {expected_version}，实际 {found_version}"}
+        subprocess.run(
+            ["xattr", "-dr", "com.apple.quarantine", str(staging)],
+            capture_output=True, timeout=60,
+        )
+        return {"ok": True, "staging": str(staging), "version": found_version}
+    except Exception as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        return {"ok": False, "error": f"准备自动更新失败：{exc}"}
+    finally:
+        if attached:
+            try:
+                subprocess.run(["hdiutil", "detach", str(mount_dir), "-quiet"], capture_output=True, timeout=60)
+            except Exception:
+                pass
+        shutil.rmtree(mount_dir, ignore_errors=True)
+
+
+def launch_swap_helper(pid: int, target_app: Path, staging: Path) -> Dict[str, Any]:
+    """Write the swap-helper script and launch it detached; it waits for pid."""
+    cache_dir = Path.home() / "Library" / "Caches" / "course2notion-b1"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    script_path = cache_dir / "update_helper.sh"
+    log_path = cache_dir / "update.log"
+    script_path.write_text(UPDATE_HELPER_SCRIPT, encoding="utf-8")
+    os.chmod(script_path, 0o755)
+    try:
+        subprocess.Popen(
+            ["/bin/sh", str(script_path), str(pid), str(target_app), str(staging), str(log_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return {"ok": True, "script": str(script_path), "log": str(log_path)}
+    except Exception as exc:
+        return {"ok": False, "error": f"启动自动更新助手失败：{exc}"}

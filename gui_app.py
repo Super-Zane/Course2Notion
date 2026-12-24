@@ -13,7 +13,10 @@ Features:
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -1262,6 +1265,55 @@ class Course2NotionAPI:
             return {"ok": False, "error": "当前已经是最新版，不需要下载"}
         return updater.download_update_asset(info)
 
+    def install_update(self) -> Dict[str, Any]:
+        """Download, stage, swap-in the new .app and relaunch it automatically."""
+        with self._lock:
+            busy = self._queue_running or any(
+                q.get("status") in ("pending", "running", "paused") for q in self.queue
+            )
+        if busy:
+            return {
+                "ok": False,
+                "error": "当前还有排队中 / 暂停中 / 正在运行的任务。请先等它完成，或点「清空队列」后再安装更新（避免更新打断转录）。",
+            }
+        info = self._last_update_info
+        if not info or not info.get("ok"):
+            info = self.check_for_update()
+        if not info.get("ok"):
+            return info
+        if not info.get("has_update"):
+            return {"ok": False, "error": "当前已经是最新版，不需要更新"}
+
+        dmg = updater.download_update_asset(info)
+        if not dmg.get("ok"):
+            return dmg
+        dmg_path = Path(dmg["path"])
+
+        # gui_app.py lives at .../Course2Notion.app/Contents/Resources/app/gui_app.py
+        target_app = Path(__file__).resolve().parents[3]
+        prepared = updater.prepare_update_staging(
+            dmg_path, target_app, str(info.get("latest_version") or "")
+        )
+        if not prepared.get("ok"):
+            return {
+                "ok": False,
+                "error": f"{prepared.get('error', '准备更新失败')}（安装包已下载：{dmg_path}，可点「仅下载 DMG」手动安装）",
+            }
+        helper = updater.launch_swap_helper(os.getpid(), target_app, Path(prepared["staging"]))
+        if not helper.get("ok"):
+            shutil.rmtree(prepared["staging"], ignore_errors=True)
+            return helper
+
+        # Give the JS API response time to reach the UI, then exit. The detached
+        # helper waits for this PID, swaps staging into target_app and reopens it.
+        threading.Timer(1.8, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+        self._log(f"🚀 准备自动更新到 v{info.get('latest_version')}，软件将退出并自动重启")
+        return {
+            "ok": True,
+            "message": f"已准备好 v{info.get('latest_version')}，软件即将退出并自动重启。",
+            "version": info.get("latest_version"),
+        }
+
     def get_notification_status(self) -> Dict[str, Any]:
         _refresh_notification_settings()
         status = _NOTIFY_STATE.get("status")
@@ -2147,7 +2199,8 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
           <button class="btn btn-primary btn-xs" id="btnCheckUpdate" onclick="checkUpdateUI()">🔄 检查更新</button>
-          <button class="btn btn-success btn-xs hidden" id="btnDownloadUpdate" onclick="downloadUpdateUI()">⬇️ 下载最新版安装包</button>
+          <button class="btn btn-success btn-xs hidden" id="btnInstallUpdate" onclick="installUpdateUI()">⚡ 安装更新并重启</button>
+          <button class="btn btn-secondary btn-xs hidden" id="btnDownloadUpdate" onclick="downloadUpdateUI()">⬇️ 仅下载 DMG</button>
           <button class="btn btn-secondary btn-xs" id="btnOpenRelease" onclick="openUpdateRelease()">🌐 打开发布页</button>
         </div>
       </div>
@@ -2929,9 +2982,10 @@ HTML_UI = r"""<!DOCTYPE html>
     updateBusy = true;
     const btn = document.getElementById('btnCheckUpdate');
     const dl = document.getElementById('btnDownloadUpdate');
+    const inst = document.getElementById('btnInstallUpdate');
     const st = document.getElementById('updateStatus');
     btn.disabled = true; btn.textContent = '⏳ 检查中...';
-    dl.classList.add('hidden');
+    dl.classList.add('hidden'); inst.classList.add('hidden');
     st.textContent = '正在连接 GitHub 检查最新版本...';
     try {
       const res = await window.pywebview.api.check_for_update();
@@ -2946,14 +3000,38 @@ HTML_UI = r"""<!DOCTYPE html>
         st.innerHTML = `✅ 当前已经是最新版 <b>v${esc(res.current_version)}</b>，无需更新。`;
       } else {
         const size = res.dmg_size ? ` · 安装包约 ${(res.dmg_size / 1048576).toFixed(1)} MB` : '';
-        st.innerHTML = `🆕 发现新版本 <b>v${esc(res.latest_version)}</b>（当前 v${esc(res.current_version)}）${size}<br>点右侧「⬇️ 下载最新版安装包」会自动下载并打开 DMG；把 Course2Notion 拖进「应用程序」覆盖即可完成更新。${_renderUpdateNotes(res.notes)}`;
-        dl.classList.remove('hidden');
+        st.innerHTML = `🆕 发现新版本 <b>v${esc(res.latest_version)}</b>（当前 v${esc(res.current_version)}）${size}<br>点右侧「⚡ 安装更新并重启」会自动下载、安装到当前 App 并自动重启；如果自动安装失败，可点「⬇️ 仅下载 DMG」手动安装。${_renderUpdateNotes(res.notes)}`;
+        dl.classList.remove('hidden'); inst.classList.remove('hidden');
       }
     } catch (e) {
       st.textContent = '❌ 检查更新失败：' + e;
     } finally {
       updateBusy = false;
       btn.disabled = false; btn.textContent = '🔄 检查更新';
+    }
+  }
+
+  async function installUpdateUI() {
+    if (updateBusy) return;
+    updateBusy = true;
+    const inst = document.getElementById('btnInstallUpdate');
+    const dl = document.getElementById('btnDownloadUpdate');
+    const st = document.getElementById('updateStatus');
+    inst.disabled = true; dl.disabled = true; inst.textContent = '⏳ 正在准备更新...';
+    st.textContent = '正在下载最新版、校验安装包并准备替换当前 App，请稍候。完成后软件会自动退出并重新打开新版本...';
+    try {
+      const res = await window.pywebview.api.install_update();
+      if (!res.ok) {
+        st.innerHTML = `❌ ${esc(res.error || '自动安装失败')}`;
+        return;
+      }
+      st.innerHTML = `✅ ${esc(res.message || ('v' + (res.version || '') + ' 已准备好'))}<br>软件即将退出并自动重启，新版本打开后可以在设置里再次确认版本号。`;
+      showToast('🚀 正在安装更新并重启软件...');
+    } catch (e) {
+      st.textContent = '❌ 自动安装失败：' + e;
+    } finally {
+      updateBusy = false;
+      inst.disabled = false; dl.disabled = false; inst.textContent = '⚡ 安装更新并重启';
     }
   }
 
