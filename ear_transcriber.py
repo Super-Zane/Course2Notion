@@ -272,7 +272,7 @@ def _transcribe_assemblyai(
                     lines.append(f"{format_timestamp(0, force_hours=force_hours)} {raw_text}")
 
     header = [
-        "# 专职耳朵：课堂音频逐字稿 (01_ear_transcript)",
+        "# 课堂录音逐字稿（中德英混说，按时间记录）",
         "",
         f"> ASR 引擎：AssemblyAI (`speech_models={settings.assemblyai_speech_models}`, `language_codes=['zh', 'de', 'en']`, `speaker_labels={settings.speaker_diarization}`)",
         f"> 句段总数：{len(lines)}",
@@ -365,7 +365,7 @@ def _transcribe_deepgram(
                     lines.append(f"{format_timestamp(0, force_hours=force_hours)} {transcript}")
 
     header = [
-        "# 专职耳朵：课堂音频逐字稿 (01_ear_transcript)",
+        "# 课堂录音逐字稿（中德英混说，按时间记录）",
         "",
         f"> ASR 引擎：Deepgram (`model=nova-3`, `language=multi`, `smart_format=true`, `utterances=true`, `diarize={settings.speaker_diarization}`)",
         f"> 句段总数：{len(lines)}",
@@ -470,7 +470,7 @@ def _transcribe_openai_compat_provider(
                     lines.append(f"{format_timestamp(seg_offset, force_hours=force_hours)} {txt}")
 
     header = [
-        "# 专职耳朵：课堂音频逐字稿 (01_ear_transcript)",
+        "# 课堂录音逐字稿（中德英混说，按时间记录）",
         "",
         f"> ASR 引擎：{prov.get('name')} (`{model}`, OpenAI 兼容协议)",
         f"> 句段总数：{len(lines)}",

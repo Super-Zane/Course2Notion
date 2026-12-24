@@ -11,6 +11,7 @@ from google import genai
 from google.genai import types
 
 from config import Settings
+import output_names as outnames
 from providers import get_provider_by_id, load_providers
 from utils import sanitize_filename
 
@@ -167,10 +168,10 @@ def synthesize_note_single(
     skill_id: str | None = None,
 ) -> Dict[str, Any]:
     """Generate a Notion-ready study note using any configured provider (OpenAI / Claude / Gemini) and chosen Skill."""
-    prompt_path = out_dir / "03_chatgpt_prompt.md"
-    merged_path = out_dir / "04_merged_pack.md"
-    if not merged_path.exists():
-        raise FileNotFoundError(f"未找到合并材料包: {merged_path}")
+    prompt_file = outnames.prompt_path(out_dir)
+    merged_file = outnames.merged_path(out_dir)
+    if not merged_file.exists():
+        raise FileNotFoundError(f"未找到三份材料合并版: {merged_file}")
 
     prompt_text = ""
     if skill_id:
@@ -178,14 +179,16 @@ def synthesize_note_single(
 
         sk = get_skill_by_id(skill_id)
         if sk and sk.get("content"):
-            prompt_text = sk["content"].replace("{{SPLIT_NOTICE}}", "").replace("{{LESSON_NAME}}", out_dir.name)
+            prompt_text = outnames.localize_prompt_text(
+                sk["content"].replace("{{SPLIT_NOTICE}}", "").replace("{{LESSON_NAME}}", out_dir.name)
+            )
     if not prompt_text:
         prompt_text = (
-            prompt_path.read_text(encoding="utf-8")
-            if prompt_path.exists()
+            prompt_file.read_text(encoding="utf-8")
+            if prompt_file.exists()
             else "请将以下课堂材料整理为结构化 Notion 复习笔记。"
         )
-    merged_text = merged_path.read_text(encoding="utf-8")
+    merged_text = merged_file.read_text(encoding="utf-8")
 
     provider_label = "Cloud LLM"
     model = ""
@@ -218,7 +221,7 @@ def synthesize_note_single(
         raise ValueError(f"无效的模型标识: {target_id}")
 
     safe_tag = sanitize_filename(f"{provider_label}_{model}").replace(" ", "_")
-    note_path = out_dir / f"05_notion_note_{safe_tag}.md"
+    note_path = out_dir / f"{outnames.AI_NOTE_PREFIX}{safe_tag}.md"
     note_path.write_text(note_md + "\n", encoding="utf-8")
 
     return {

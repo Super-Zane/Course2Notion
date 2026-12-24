@@ -406,7 +406,7 @@ def analyze_eye(
         )
 
     header = [
-        "# 专职眼睛：课堂画面 PPT / 板书 / 标注记录 (02_eye_visual)",
+        "# 课堂画面板书（PPT / 电子教材 / 语法表 / 手写板书 / 红笔标注）",
         "",
         f"> 视频总时长：{format_duration_human(total_duration)} | 分片数：{len(chunks)} | 抽帧率：{settings.eye_fps} fps",
         f"> 使用模型：{', '.join(dict.fromkeys(models_used))}",

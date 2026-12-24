@@ -9,6 +9,22 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from config import Settings
+from output_names import (
+    AI_NOTE_PREFIX,
+    AI_PROMPT,
+    EAR_TRANSCRIPT,
+    EYE_VISUAL,
+    MERGED_PACK,
+    SPLIT_DIR,
+    TEACHER_HANDOUT,
+    USAGE_GUIDE,
+    localize_prompt_text,
+    load_output_status,
+    migrate_legacy_output_dir,
+    split_part_filename,
+    split_part_relpath,
+    status_path,
+)
 from utils import (
     console,
     format_duration_human,
@@ -46,6 +62,116 @@ def _split_text_into_parts(text: str, max_chars: int) -> List[str]:
     return parts
 
 
+def _write_usage_guide(
+    out_dir: Path,
+    lesson_name: str,
+    total_duration: float,
+    docx_chars: int,
+    ear_chars: int,
+    eye_chars: int,
+    merged_chars: int,
+    has_prompt: bool,
+    part_count: int,
+) -> Path:
+    """Write a plain-Chinese README explaining every file and its usage."""
+    guide = out_dir / USAGE_GUIDE
+    prompt_row = (
+        f"| `{AI_PROMPT}` | 软件按你选的笔记 Skill 生成的 AI 整理要求 | 和 `{MERGED_PACK}` 一起发给 AI；纯转录模式下没有这个文件 |"
+        if has_prompt
+        else f"| （本次为纯转录模式，没有 `{AI_PROMPT}`） | 没有附带 AI 整理提示词，零额外大模型消耗 | 直接把 04 或 01+02+03 发给你自己的 AI 即可 |"
+    )
+    parts_row = (
+        f"| `{SPLIT_DIR}/` | 材料总字数超过上限时，自动切成 {part_count} 个分段 | 按 `第1部分` → `第2部分` → … 的顺序分批发给 AI |"
+        if part_count
+        else ""
+    )
+    parts_tip = (
+        f"如果出现了 `{SPLIT_DIR}/` 文件夹：按 `第1部分_共{part_count}部分.md` → "
+        f"`第{part_count}部分_共{part_count}部分.md` 的顺序发；每一批都说“这是第 X/{part_count} 部分，请先记住，等我发完再统一整理”。"
+        if part_count
+        else f"如果文件夹里没有 `{SPLIT_DIR}/`，说明 `{MERGED_PACK}` 可以直接整篇发给 AI。"
+    )
+    content = f"""# 先看这里：这些文件分别是什么？
+
+> 这是 Course2Notion 自动生成的**课程材料包**，不是最终笔记。  
+> 它把一节课拆成“老师讲义、录音逐字稿、画面板书”三份原始材料，方便你交给 AI 生成 Notion 笔记。文件已经改成中文名，并按编号排列。
+
+- **课程**：{lesson_name}
+- **课程时长**：{format_duration_human(total_duration)}
+- **字数统计**：老师讲义约 {docx_chars:,} 字；课堂录音约 {ear_chars:,} 字；课堂画面约 {eye_chars:,} 字；三份合并后约 {merged_chars:,} 字。
+
+## 一眼看懂每个文件
+
+| 文件 | 里面是什么 | 怎么用 |
+|---|---|---|
+| `{TEACHER_HANDOUT}` | 老师发的 Word / PDF / PPT 讲义；德语拼写、语法表和教材原句的最权威基准 | 用它校对单词拼写、词尾和固定搭配 |
+| `{EAR_TRANSCRIPT}` | 把课堂里老师和你说的中文、德语、英语混合录音按时间写下来，并尽量标出【老师】/【我】等说话人 | 看老师怎么解释、怎么纠错、哪里是考点 |
+| `{EYE_VISUAL}` | 只看视频画面：PPT、电子教材、语法表、手写板书、红笔/荧光笔标注 | 补全讲义里没有的板书、表格和画面重点 |
+| `{MERGED_PACK}` | 把前面 01 + 02 + 03 三份材料串在一起的完整合集 | 直接交给长文本 AI，一次读完所有材料 |
+{prompt_row}
+{parts_row}
+
+> 如果你在软件里点了「直接出笔记」，这里还会多出 `{AI_NOTE_PREFIX}模型名.md`：这是已经整理好的最终笔记，可以直接打开或同步到 Notion。
+
+## 推荐怎么用
+
+**情况 A：文件夹里有 `05_AI整理提示词.md`（你在软件里选了 AI Skill）**
+
+1. 打开 `{AI_PROMPT}`，复制整份提示词。
+2. 把这份提示词和 `{MERGED_PACK}` 一起发给你常用的 AI（如 ChatGPT）。
+3. {parts_tip}
+4. AI 输出完整的 Notion 格式笔记后，复制到 Notion 或回到软件的「领取 MD / 直出笔记」里同步。
+
+**情况 B：只有纯转录文件（没有 05 提示词）**
+
+- 直接把 `{MERGED_PACK}`（或者 01、02、03 三份独立文件）发给你自己接入了笔记 Skill 的 AI 即可。
+
+### 补充说明
+- 三份材料的分工：**01 老师讲义 = 拼写最高基准**；**02 课堂录音 = 老师口头讲解**；**03 画面板书 = PPT/板书补充**。
+- `{SPLIT_DIR}/` 只有在合并字数超过上限时才会出现；出现的分批发给 AI 时，按文件名里的“第 1 部分 / 第 2 部分”顺序发。
+- `.course2notion/` 是软件内部使用的任务记录，平常不需要打开。
+"""
+    guide.write_text(content, encoding="utf-8")
+    return guide
+
+
+def ensure_usage_guide(out_dir: Path) -> Path:
+    """Create 00_先看这里_文件说明.md for an existing/migrated output folder."""
+    guide = out_dir / USAGE_GUIDE
+    if guide.exists():
+        return guide
+    if not any(
+        (out_dir / name).exists()
+        for name in (TEACHER_HANDOUT, EAR_TRANSCRIPT, EYE_VISUAL, MERGED_PACK)
+    ):
+        return guide
+    st = load_output_status(out_dir)
+    stats = st.get("stats", {})
+
+    def _chars(filename: str, fallback: int) -> int:
+        p = out_dir / filename
+        try:
+            return len(p.read_text(encoding="utf-8")) if p.exists() else fallback
+        except OSError:
+            return fallback
+
+    parts_dir = out_dir / SPLIT_DIR
+    part_count = len(list(parts_dir.glob("*.md"))) if parts_dir.exists() else 0
+    lesson_name = st.get("lesson_name") or out_dir.name
+    duration = float(stats.get("duration_seconds") or 0)
+    return _write_usage_guide(
+        out_dir=out_dir,
+        lesson_name=lesson_name,
+        total_duration=duration,
+        docx_chars=_chars(TEACHER_HANDOUT, int(stats.get("docx_chars") or 0)),
+        ear_chars=_chars(EAR_TRANSCRIPT, int(stats.get("ear_chars") or 0)),
+        eye_chars=_chars(EYE_VISUAL, int(stats.get("eye_chars") or 0)),
+        merged_chars=_chars(MERGED_PACK, int(stats.get("merged_chars") or 0)),
+        has_prompt=(out_dir / AI_PROMPT).exists(),
+        part_count=part_count,
+    )
+
+
 def build_delivery_package(
     lesson_name: str,
     total_duration: float,
@@ -59,7 +185,7 @@ def build_delivery_package(
     skill_id: str | None = None,
     output_dir: Path | None = None,
 ) -> Path:
-    """Create output/<YYYYMMDD>_<video_stem>/ with all deliverables.
+    """Create output/<YYYYMMDD>_<序号>_<课程>/ with clearly named Chinese deliverables.
 
     ``output_dir`` lets the GUI pass an already allocated, sequence-prefixed
     folder (e.g. 20261224_01_第1节) so queued lessons never collide.
@@ -69,10 +195,14 @@ def build_delivery_package(
     out_dir = Path(output_dir) if output_dir is not None else settings.output_dir / f"{date_prefix}_{safe_stem}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1-3. Copy the three core source markdown files
-    out_docx = out_dir / "00_teacher_docx.md"
-    out_ear = out_dir / "01_ear_transcript.md"
-    out_eye = out_dir / "02_eye_visual.md"
+    # Upgrade an old-layout folder in place (old names -> Chinese names,
+    # status.json -> hidden .course2notion/任务信息.json, old AI notes kept).
+    migrate_legacy_output_dir(out_dir)
+
+    # 1-3. Copy the three core source markdown files under plain-Chinese names
+    out_docx = out_dir / TEACHER_HANDOUT
+    out_ear = out_dir / EAR_TRANSCRIPT
+    out_eye = out_dir / EYE_VISUAL
 
     shutil.copy2(docx_md_path, out_docx)
     shutil.copy2(ear_md_path, out_ear)
@@ -82,44 +212,44 @@ def build_delivery_package(
     ear_text = out_ear.read_text(encoding="utf-8")
     eye_text = out_eye.read_text(encoding="utf-8")
 
-    # 4. Build 04_merged_pack.md
+    # 4. Build the merged materials file
     merged_text = (
-        f"# 课程三源融合材料包：{lesson_name}\n\n"
+        f"# 课堂材料合集（老师讲义 + 录音逐字稿 + 画面板书）：{lesson_name}\n\n"
         f"- 课程时长：{format_duration_human(total_duration)}\n"
-        f"- 随堂讲义字数：{len(docx_text):,}\n"
-        f"- 耳朵逐字稿字数：{len(ear_text):,}\n"
-        f"- 眼睛画面记录字数：{len(eye_text):,}\n\n"
+        f"- 老师原版讲义：{len(docx_text):,} 字\n"
+        f"- 课堂录音逐字稿：{len(ear_text):,} 字\n"
+        f"- 课堂画面板书：{len(eye_text):,} 字\n\n"
         "========================================================================\n"
-        "【材料一 / 最高基准】00_teacher_docx.md（老师原版随堂课堂笔记）\n"
+        f"【材料一 · 老师原版讲义（拼写与教材原句的最高基准）】{TEACHER_HANDOUT}\n"
         "========================================================================\n\n"
         f"{docx_text.strip()}\n\n"
         "========================================================================\n"
-        "【材料二 / 专职耳朵】01_ear_transcript.md（中德英混说音频逐字稿）\n"
+        f"【材料二 · 课堂录音逐字稿（中德英混说，按时间记录）】{EAR_TRANSCRIPT}\n"
         "========================================================================\n\n"
         f"{ear_text.strip()}\n\n"
         "========================================================================\n"
-        "【材料三 / 专职眼睛】02_eye_visual.md（PPT / 电子教材 / 板书 / 红笔标注）\n"
+        f"【材料三 · 课堂画面板书（PPT / 电子教材 / 语法表 / 手写板书 / 红笔标注）】{EYE_VISUAL}\n"
         "========================================================================\n\n"
         f"{eye_text.strip()}\n"
     )
-    out_merged = out_dir / "04_merged_pack.md"
+    out_merged = out_dir / MERGED_PACK
     out_merged.write_text(merged_text, encoding="utf-8")
 
-    # 5. Split into parts/ if total chars exceed MAX_MERGED_CHARS (default 24,000)
-    parts_dir = out_dir / "parts"
+    # 5. Split into 06_超长分段_分批发给AI/ if chars exceed MAX_MERGED_CHARS
+    parts_dir = out_dir / SPLIT_DIR
     part_files: List[Path] = []
     if len(merged_text) > settings.max_merged_chars:
         parts_dir.mkdir(parents=True, exist_ok=True)
         # Clean old parts if re-running
-        for old in parts_dir.glob("part*.md"):
+        for old in parts_dir.glob("*.md"):
             old.unlink()
 
         chunks = _split_text_into_parts(merged_text, settings.max_merged_chars)
         total_parts = len(chunks)
         for i, chunk_text in enumerate(chunks, start=1):
-            p_path = parts_dir / f"part{i}.md"
+            p_path = parts_dir / split_part_filename(i, total_parts)
             part_header = (
-                f"<!-- 第 {i}/{total_parts} 部分 | 课程：{lesson_name} | "
+                f"<!-- 第 {i} 部分 / 共 {total_parts} 部分 | 课程：{lesson_name} | "
                 f"本段字数：{len(chunk_text):,} -->\n\n"
             )
             p_path.write_text(part_header + chunk_text, encoding="utf-8")
@@ -127,9 +257,9 @@ def build_delivery_package(
     elif parts_dir.exists():
         shutil.rmtree(parts_dir)
 
-    # 6. Render 03_chatgpt_prompt.md (skipped cleanly when skill_id == "none" for pure transcription)
+    # 6. Render the AI prompt (skipped cleanly when skill_id == "none" for pure transcription)
     chosen_skill_id = skill_id if skill_id is not None else (getattr(settings, "default_skill_id", "") or "")
-    out_prompt = out_dir / "03_chatgpt_prompt.md"
+    out_prompt = out_dir / AI_PROMPT
     if chosen_skill_id == "none":
         if out_prompt.exists():
             out_prompt.unlink()
@@ -159,29 +289,29 @@ def build_delivery_package(
                 )
 
         file_list_lines = [
-            "- `00_teacher_docx.md`（老师随堂讲义原稿，拼写与教材原句最高基准）",
-            "- `01_ear_transcript.md`（音频逐字稿，中德英混说讲解与考点提示）",
-            "- `02_eye_visual.md`（纯画面 PPT / 教材 / 语法表 / 红笔标注）",
-            "- `04_merged_pack.md`（以上三份材料的单文件合集）",
+            f"- `{TEACHER_HANDOUT}`（老师原版讲义：拼写与教材原句的最高基准）",
+            f"- `{EAR_TRANSCRIPT}`（课堂录音逐字稿：中德英混说讲解与考点提示）",
+            f"- `{EYE_VISUAL}`（课堂画面板书：PPT / 教材 / 语法表 / 红笔标注）",
+            f"- `{MERGED_PACK}`（以上三份材料的完整合集）",
         ]
         if part_files:
             for pf in part_files:
-                file_list_lines.append(f"- `parts/{pf.name}`（超长自动切分版）")
+                file_list_lines.append(f"- `{SPLIT_DIR}/{pf.name}`（超长自动切分版）")
 
         if part_files:
-            part_names = "、".join(f"`parts/{p.name}`" for p in part_files)
+            part_names = "、".join(f"`{SPLIT_DIR}/{p.name}`" for p in part_files)
             split_notice = (
                 f"> ⚠️ **超长内容分轮发送提醒**：本课合并材料总字数为 **{len(merged_text):,} 字**，"
-                f"已超过 `{settings.max_merged_chars:,}` 字阈值，系统已在 `parts/` 目录自动切分为 "
+                f"已超过 `{settings.max_merged_chars:,}` 字阈值，系统已在 `{SPLIT_DIR}/` 目录自动切分为 "
                 f"**{len(part_files)} 个分段**（{part_names}）。\n"
                 f"> 请按以下两步/分轮方式发送给 ChatGPT：\n"
-                f"> 1. 先发送本提示词 + `parts/part1.md`，并在末尾注明“这是第 1/{len(part_files)} 部分，请先接收并记住内容，等我发完最后一部分再统一输出完整 Notion 笔记”。\n"
-                f"> 2. 依次发送剩余分段，最后发送 `parts/part{len(part_files)}.md` 并指令“材料已全部发送完毕，请现在按模板输出完整笔记”。"
+                f"> 1. 先发送本提示词 + `{SPLIT_DIR}/{part_files[0].name}`，并在末尾注明“这是第 1/{len(part_files)} 部分，请先接收并记住内容，等我发完最后一部分再统一输出完整 Notion 笔记”。\n"
+                f"> 2. 依次发送剩余分段，最后发送 `{SPLIT_DIR}/{part_files[-1].name}` 并指令“材料已全部发送完毕，请现在按模板输出完整笔记”。"
             )
         else:
             split_notice = (
                 f"> ✅ **单轮直发提示**：本课合并材料总字数为 **{len(merged_text):,} 字**"
-                f"（未超过 {settings.max_merged_chars:,} 字），可直接将本提示词与 `04_merged_pack.md`（或三份独立文件）一次性发给 ChatGPT。"
+                f"（未超过 {settings.max_merged_chars:,} 字），可直接将本提示词与 `{MERGED_PACK}`（或 01/02/03 三份独立文件）一次性发给 ChatGPT。"
             )
 
         replacements = {
@@ -206,13 +336,28 @@ def build_delivery_package(
         for key, val in replacements.items():
             rendered_prompt = rendered_prompt.replace(key, val)
 
+        rendered_prompt = localize_prompt_text(rendered_prompt, total_parts=len(part_files))
         out_prompt.write_text(rendered_prompt, encoding="utf-8")
 
-    # 7. Write status.json into output directory
+    # 6b. Explain every file in plain Chinese so the folder is self-documenting.
+    _write_usage_guide(
+        out_dir=out_dir,
+        lesson_name=lesson_name,
+        total_duration=total_duration,
+        docx_chars=len(docx_text),
+        ear_chars=len(ear_text),
+        eye_chars=len(eye_text),
+        merged_chars=len(merged_text),
+        has_prompt=out_prompt.exists(),
+        part_count=len(part_files),
+    )
+
+    # 7. Write internal task info into a hidden folder (keeps the visible root tidy)
     final_status = {
         **status_data,
         "completed_at": now_iso(),
         "output_dir": str(out_dir),
+        "output_layout": "chinese-v1",
         "stats": {
             "duration_seconds": round(total_duration, 2),
             "duration_human": format_duration_human(total_duration),
@@ -220,10 +365,10 @@ def build_delivery_package(
             "ear_chars": len(ear_text),
             "eye_chars": len(eye_text),
             "merged_chars": len(merged_text),
-            "split_parts": [f"parts/{p.name}" for p in part_files],
+            "split_parts": [split_part_relpath(i, len(part_files)) for i in range(1, len(part_files) + 1)],
         },
     }
-    save_json(out_dir / "status.json", final_status)
+    save_json(status_path(out_dir), final_status)
 
     # 8. Cleanup tmp/ unless --keep-tmp
     if not keep_tmp and tmp_dir.exists():

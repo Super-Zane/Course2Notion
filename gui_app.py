@@ -30,7 +30,8 @@ from webview.dom import DOMEventHandler
 from config import Settings, save_user_env
 from doc_parser import parse_materials_to_markdown
 from ear_transcriber import transcribe_ear
-from exporter import build_delivery_package
+from exporter import build_delivery_package, ensure_usage_guide
+import output_names as outnames
 from eye_analyzer import analyze_eye
 from media_processor import load_cached_manifest, process_audio_only, process_media
 from note_synthesizer import list_available_llm_targets, synthesize_notes_multi
@@ -67,17 +68,62 @@ _NOTIFY_STATE: Dict[str, Any] = {"status": None}
 _NOTIFY_DELEGATE: Any = None
 
 
+def _request_notification_authorization() -> bool:
+    """Ask macOS for alert+sound notification permission (prompt on first use)."""
+    try:
+        from UserNotifications import (
+            UNAuthorizationOptionAlert,
+            UNAuthorizationOptionSound,
+            UNUserNotificationCenter,
+        )
+
+        center = UNUserNotificationCenter.currentNotificationCenter()
+
+        def _on_granted(granted, error):
+            # 2 = authorized, 1 = denied
+            _NOTIFY_STATE["status"] = 2 if granted else 1
+
+        center.requestAuthorizationWithOptions_completionHandler_(
+            UNAuthorizationOptionAlert | UNAuthorizationOptionSound,
+            _on_granted,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _refresh_notification_settings() -> None:
+    """Read the current authorization status; ask if the user hasn't decided."""
+    try:
+        from UserNotifications import (
+            UNAuthorizationStatusNotDetermined,
+            UNUserNotificationCenter,
+        )
+
+        center = UNUserNotificationCenter.currentNotificationCenter()
+
+        def _on_settings(settings):
+            try:
+                status = int(settings.authorizationStatus())
+            except Exception:
+                return
+            _NOTIFY_STATE["status"] = status
+            if status == int(UNAuthorizationStatusNotDetermined):
+                _request_notification_authorization()
+
+        center.getNotificationSettingsWithCompletionHandler_(_on_settings)
+    except Exception:
+        pass
+
+
 def _setup_notifications() -> None:
-    """Register the foreground presenter and ask for notification permission once."""
+    """Register the foreground presenter and check/request notification permission."""
     global _NOTIFY_DELEGATE
     if sys.platform != "darwin":
         return
     try:
         from Foundation import NSObject
         from UserNotifications import (
-            UNAuthorizationOptionAlert,
-            UNAuthorizationOptionSound,
-            UNAuthorizationStatusNotDetermined,
             UNNotificationPresentationOptionBanner,
             UNNotificationPresentationOptionList,
             UNNotificationPresentationOptionSound,
@@ -103,33 +149,10 @@ def _setup_notifications() -> None:
         center.setDelegate_(_NOTIFY_DELEGATE)
     except Exception:
         pass
-
-    def _on_settings(settings):
-        try:
-            status = int(settings.authorizationStatus())
-        except Exception:
-            return
-        _NOTIFY_STATE["status"] = status
-        if status == int(UNAuthorizationStatusNotDetermined):
-            def _on_granted(granted, error):
-                # 2 = authorized, 1 = denied
-                _NOTIFY_STATE["status"] = 2 if granted else 1
-
-            try:
-                center.requestAuthorizationWithOptions_completionHandler_(
-                    UNAuthorizationOptionAlert | UNAuthorizationOptionSound,
-                    _on_granted,
-                )
-            except Exception:
-                pass
-
-    try:
-        center.getNotificationSettingsWithCompletionHandler_(_on_settings)
-    except Exception:
-        pass
+    _refresh_notification_settings()
 
 
-def _send_notification(title: str, message: str) -> None:
+def _send_notification(title: str, message: str) -> bool:
     """Post a completion notification with the app's own C2N icon.
 
     UserNotifications is called from our C2N app bundle, so the notification
@@ -154,7 +177,7 @@ def _send_notification(title: str, message: str) -> None:
             UNUserNotificationCenter.currentNotificationCenter().addNotificationRequest_withCompletionHandler_(
                 request, lambda error: None
             )
-            return
+            return True
         except Exception:
             pass
 
@@ -163,6 +186,7 @@ def _send_notification(title: str, message: str) -> None:
         ["osascript", "-e", f'display notification "{safe_msg}" with title "{title}"'],
         check=False,
     )
+    return False
 
 
 def _resolve_app_icon_path() -> Optional[Path]:
@@ -772,6 +796,30 @@ class Course2NotionAPI:
         self._log("🧹 已清空队列（已输出的文件不会被删除）")
         return {"ok": True, "cleared": count, "queue": self.get_queue()}
 
+    def retry_queue_item(self, task_id: str) -> Dict[str, Any]:
+        """Put one failed task back to pending (keeping its cache/output folder)."""
+        start_worker = False
+        with self._lock:
+            task = next((q for q in self.queue if q["id"] == task_id), None)
+            if task is None:
+                return {"ok": False, "error": "任务不存在（可能已被清空）"}
+            if task.get("status") != "error":
+                return {"ok": False, "error": "只有失败的任务可以重试"}
+            task["status"] = "pending"
+            task["progress"] = 0
+            task["error"] = ""
+            self.job["error"] = ""
+            if not self._queue_running:
+                self._queue_running = True
+                self._queue_paused = False
+                self._gate = RunGate()
+                set_gate(self._gate)
+                start_worker = True
+        if start_worker:
+            threading.Thread(target=self._run_queue_worker, daemon=True).start()
+        self._log(f"🔄 已重试失败任务（继续复用已缓存的进度）")
+        return {"ok": True, "queue": self.get_queue()}
+
     def pause_job(self) -> Dict[str, Any]:
         """Pause the active queue item (FFmpeg children get SIGSTOP, cloud polls wait)."""
         with self._lock:
@@ -899,6 +947,51 @@ class Course2NotionAPI:
                     self.job["headline"] = "队列已停止，等待下一步操作"
             set_gate(None)
 
+    def _resolve_work_root(
+        self,
+        default_root: Path,
+        safe_stem: str,
+        primary_media: Optional[Path],
+        docs: List[Path],
+    ) -> Path:
+        """Reuse a matching existing cache after an app restart.
+
+        Normal queued runs use a sequence-prefixed work dir. If the app was
+        restarted (queue is in memory only) and the same source files are added
+        again, recover the previous cache by comparing source_video/source_docs
+        in status.json. This lets a failed/partial lesson resume instead of
+        re-spending API quota from zero.
+        """
+        if default_root.exists():
+            return default_root
+        work_root = self.settings.work_dir
+        if not work_root.exists():
+            return default_root
+        want_video = str(primary_media) if primary_media else None
+        want_docs = {str(d) for d in docs}
+        matches: List[tuple[float, Path]] = []
+        for d in work_root.iterdir():
+            if not d.is_dir():
+                continue
+            if d.name != safe_stem and not d.name.endswith("_" + safe_stem):
+                continue
+            st = load_json(d / "status.json")
+            if not st:
+                continue
+            have_video = st.get("source_video")
+            have_docs = {str(x) for x in (st.get("source_docs") or [])}
+            if have_video == want_video and have_docs == want_docs:
+                try:
+                    matches.append((d.stat().st_mtime, d))
+                except OSError:
+                    pass
+        if matches:
+            matches.sort(reverse=True)
+            chosen = matches[0][1]
+            self._log(f"♻️ 已找到上次未完成的缓存目录，继续复用：{chosen.name}")
+            return chosen
+        return default_root
+
     def _execute_single_task(self, task: Dict[str, Any]) -> None:
         task_id = task["id"]
         wait_if_paused()
@@ -929,7 +1022,8 @@ class Course2NotionAPI:
             safe_stem = sanitize_filename(lesson_name)
             # Unique work dir per queued task/sequence: two lessons with the same
             # video stem must never share partial cache or overwrite each other.
-            work_root = self.settings.work_dir / f"{int(task.get('sequence') or 0):02d}_{safe_stem}"
+            default_work_root = self.settings.work_dir / f"{int(task.get('sequence') or 0):02d}_{safe_stem}"
+            work_root = self._resolve_work_root(default_work_root, safe_stem, primary_media, docs)
             tmp_dir = work_root / "tmp"
             cache_dir = work_root / "cache"
             status_path = work_root / "status.json"
@@ -998,8 +1092,8 @@ class Course2NotionAPI:
             # Stage 2: Cloud Recognition
             self._set_stage("cloud", "running")
             if media_kind == "doc_only" or primary_media is None:
-                ear_md_path.write_text("# 专职耳朵\n\n> 纯文档模式，无音频。\n", encoding="utf-8")
-                eye_md_path.write_text("# 专职眼睛\n\n> 纯文档模式，无画面。\n", encoding="utf-8")
+                ear_md_path.write_text("# 课堂录音逐字稿\n\n> 纯文档模式，本次没有音频。\n", encoding="utf-8")
+                eye_md_path.write_text("# 课堂画面板书\n\n> 纯文档模式，本次没有视频画面。\n", encoding="utf-8")
                 self._set_stage("cloud", "done")
             elif media_kind == "audio":
                 self._set_job(progress=58, headline=f"[{lesson_name}] 阶段 3/4：专职耳朵 ({self.settings.ear_provider}) 听写中...")
@@ -1012,7 +1106,7 @@ class Course2NotionAPI:
                     force=force,
                 )
                 self._log(f"✅ 专职耳朵完成（{ear_meta.get('char_count', 0):,} 字）")
-                eye_md_path.write_text("# 专职眼睛\n\n> 纯音频模式，无视频画面。\n", encoding="utf-8")
+                eye_md_path.write_text("# 课堂画面板书\n\n> 纯音频模式，本次没有视频画面。\n", encoding="utf-8")
                 self._set_stage("cloud", "done")
             else:
                 self._set_job(progress=52, headline=f"[{lesson_name}] 阶段 3/4：双轨并发云端识别中（耳朵 + 眼睛）...")
@@ -1123,10 +1217,12 @@ class Course2NotionAPI:
                 deliverables=deliverables,
             )
             self._log(f"🎉 完成交付：{out_dir}")
-            _send_notification(
+            native_sent = _send_notification(
                 "Course2Notion",
                 f"《{lesson_name}》转录完成，可一键直出笔记或同步 Notion！",
             )
+            if not native_sent:
+                self._log("ℹ️ 通知权限未开启，本次使用系统脚本通知。点顶部「请求通知权限」并允许后，后续通知会显示 C2N 图标。")
         except TaskCancelled:
             self._log(f"⏹️ 已删除/取消任务 [{task['title']}]")
             with self._lock:
@@ -1135,9 +1231,32 @@ class Course2NotionAPI:
                 if self.job.get("active_task_id") == task_id:
                     self.job["active_task_id"] = ""
         except Exception as exc:
-            self._log(f"❌ [{task['title']}] 失败：{exc}")
-            self._update_queue_item(task_id, status="error", error=str(exc))
-            self._set_job(status="error", headline=f"任务失败：{task['title']}", error=str(exc))
+            err_text = str(exc).strip() or exc.__class__.__name__
+            self._log(f"❌ [{task['title']}] 失败：{err_text}")
+            self._update_queue_item(task_id, status="error", error=err_text)
+            if task.get("output_dir") and not Path(task["output_dir"]).exists():
+                self._update_queue_item(task_id, output_dir="")
+            self._set_job(status="error", headline=f"任务失败：{task['title']}", error=err_text)
+
+    def get_notification_status(self) -> Dict[str, Any]:
+        status = _NOTIFY_STATE.get("status")
+        return {"ok": True, "status": status, "ready": status in (2, 3, 4)}
+
+    def request_notification_permission(self) -> Dict[str, Any]:
+        # Refresh first: status may have changed in System Settings.
+        _refresh_notification_settings()
+        _request_notification_authorization()
+        return {"ok": True}
+
+    def open_notification_settings(self) -> Dict[str, Any]:
+        try:
+            subprocess.run(
+                ["open", "x-apple.systempreferences:com.apple.Notifications-Settings.extension"],
+                check=False,
+            )
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def get_job_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -1146,6 +1265,7 @@ class Course2NotionAPI:
                 "queue": json.loads(json.dumps(self.queue)),
                 "queue_running": self._queue_running,
                 "queue_paused": self._queue_paused,
+                "notifications_ready": _NOTIFY_STATE.get("status") in (2, 3, 4),
             }
 
     # ------------------------------------------------------------------
@@ -1175,7 +1295,7 @@ class Course2NotionAPI:
             return {"ok": False, "error": str(exc)}
 
     def export_prompt_template(self, out_dir: str, skill_id: str) -> Dict[str, Any]:
-        """Render the chosen Skill into 03_chatgpt_prompt.md inside out_dir (zero LLM API cost)."""
+        """Render the chosen Skill into 05_AI整理提示词.md (zero LLM API cost)."""
         try:
             from skills import get_skill_by_id
 
@@ -1183,12 +1303,13 @@ class Course2NotionAPI:
             folder = Path(out_dir)
             if not folder.exists():
                 return {"ok": False, "error": "输出目录不存在"}
+            outnames.migrate_legacy_output_dir(folder)
             skill = get_skill_by_id(skill_id)
             template = (skill or {}).get("content", "").strip()
             if not template:
                 return {"ok": False, "error": "所选 Skill 内容为空"}
 
-            st = load_json(folder / "status.json")
+            st = outnames.load_output_status(folder)
             stats = st.get("stats", {})
             lesson_name = st.get("lesson_name") or folder.name
             duration = stats.get("duration_human") or "未知"
@@ -1196,16 +1317,22 @@ class Course2NotionAPI:
             ear_c = int(stats.get("ear_chars") or 0)
             eye_c = int(stats.get("eye_chars") or 0)
             merged_c = int(stats.get("merged_chars") or 0)
-            split_parts = stats.get("split_parts") or []
+
+            parts_dir = folder / outnames.SPLIT_DIR
+            part_files = sorted(
+                parts_dir.glob("*.md"),
+                key=lambda p: (int(re.search(r"第(\d+)部分", p.name).group(1)) if re.search(r"第(\d+)部分", p.name) else 0, p.name),
+            ) if parts_dir.exists() else []
+            split_parts = [f"{outnames.SPLIT_DIR}/{p.name}" for p in part_files]
 
             file_lines = [
-                "- `00_teacher_docx.md`（讲义原稿解析）",
-                "- `01_ear_transcript.md`（音频逐字稿）",
-                "- `02_eye_visual.md`（画面 PPT / 板书记录）",
-                "- `04_merged_pack.md`（三源融合合集）",
+                f"- `{outnames.TEACHER_HANDOUT}`（老师原版讲义：拼写与教材原句的基准）",
+                f"- `{outnames.EAR_TRANSCRIPT}`（课堂录音逐字稿）",
+                f"- `{outnames.EYE_VISUAL}`（课堂画面 PPT / 板书 / 红笔标注）",
+                f"- `{outnames.MERGED_PACK}`（三份材料的完整合集）",
             ]
             for sp in split_parts:
-                file_lines.append(f"- `{sp}`（自动切分分段）")
+                file_lines.append(f"- `{sp}`（超长自动切分分段）")
 
             if split_parts:
                 p_names = "、".join(f"`{sp}`" for sp in split_parts)
@@ -1221,7 +1348,7 @@ class Course2NotionAPI:
                 rendered = (
                     f"{split_notice}\n\n"
                     f"> 本课：`{lesson_name}` | 时长：`{duration}` | "
-                    f"字数：讲义 {docx_c:,} / 耳朵 {ear_c:,} / 眼睛 {eye_c:,} / 合计 {merged_c:,}\n\n---\n\n"
+                    f"字数：讲义 {docx_c:,} / 课堂录音 {ear_c:,} / 画面板书 {eye_c:,} / 合计 {merged_c:,}\n\n---\n\n"
                     + rendered
                 )
             for k, v in {
@@ -1236,11 +1363,14 @@ class Course2NotionAPI:
             }.items():
                 rendered = rendered.replace(k, v)
 
-            out_prompt = folder / "03_chatgpt_prompt.md"
+            rendered = outnames.localize_prompt_text(rendered, total_parts=len(split_parts))
+            out_prompt = folder / outnames.AI_PROMPT
             out_prompt.write_text(rendered + "\n", encoding="utf-8")
+            ensure_usage_guide(folder)
             return {
                 "ok": True,
                 "path": str(out_prompt),
+                "name": out_prompt.name,
                 "skill_name": skill.get("name", ""),
                 "chars": len(rendered),
             }
@@ -1304,11 +1434,30 @@ class Course2NotionAPI:
         if not out_dir.exists():
             return []
         order_priority = {
-            "03_chatgpt_prompt.md": 2,
-            "04_merged_pack.md": 3,
-            "00_teacher_docx.md": 5,
-            "01_ear_transcript.md": 6,
-            "02_eye_visual.md": 7,
+            outnames.USAGE_GUIDE: 0,
+            outnames.AI_PROMPT: 2,
+            outnames.LEGACY_AI_PROMPT: 2,
+            outnames.MERGED_PACK: 3,
+            outnames.LEGACY_MERGED_PACK: 3,
+            outnames.TEACHER_HANDOUT: 5,
+            outnames.LEGACY_TEACHER_HANDOUT: 5,
+            outnames.EAR_TRANSCRIPT: 6,
+            outnames.LEGACY_EAR_TRANSCRIPT: 6,
+            outnames.EYE_VISUAL: 7,
+            outnames.LEGACY_EYE_VISUAL: 7,
+        }
+        label_map = {
+            outnames.USAGE_GUIDE: "先看这里：文件用途与使用顺序",
+            outnames.AI_PROMPT: "发给 AI 的整理提示词",
+            outnames.LEGACY_AI_PROMPT: "发给 AI 的整理提示词（旧版文件名）",
+            outnames.MERGED_PACK: "三份材料合并版（可直接发给 AI）",
+            outnames.LEGACY_MERGED_PACK: "三份材料合并版（旧版文件名）",
+            outnames.TEACHER_HANDOUT: "老师原版讲义（拼写与教材原句基准）",
+            outnames.LEGACY_TEACHER_HANDOUT: "老师原版讲义（旧版文件名）",
+            outnames.EAR_TRANSCRIPT: "课堂录音逐字稿（老师讲解与提问）",
+            outnames.LEGACY_EAR_TRANSCRIPT: "课堂录音逐字稿（旧版文件名）",
+            outnames.EYE_VISUAL: "课堂画面板书（PPT / 板书 / 红笔标注）",
+            outnames.LEGACY_EYE_VISUAL: "课堂画面板书（旧版文件名）",
         }
         items: List[Dict[str, Any]] = []
         for p in sorted(out_dir.rglob("*.md")):
@@ -1317,19 +1466,15 @@ class Course2NotionAPI:
                 chars = len(p.read_text(encoding="utf-8"))
             except OSError:
                 chars = 0
-            if rel.startswith("05_notion_note_"):
+            if rel.startswith(outnames.AI_NOTE_PREFIX) or rel.startswith(outnames.LEGACY_AI_NOTE_PREFIX):
                 prio = 1
-                desc = "✨ AI 直出精讲笔记（可直接同步 Notion）"
+                desc = "✨ AI 已整理好的最终笔记（可直接打开或同步 Notion）"
+            elif rel.startswith(outnames.SPLIT_DIR + "/") or rel.startswith(outnames.LEGACY_SPLIT_DIR + "/"):
+                prio = 4
+                desc = "超长自动分段（按文件名顺序发给 AI）"
             else:
-                prio = order_priority.get(rel, 4 if rel.startswith("parts/") else 9)
-                label_map = {
-                    "03_chatgpt_prompt.md": "AI 专用整理提示词",
-                    "04_merged_pack.md": "三源融合完整合集包",
-                    "00_teacher_docx.md": "随堂讲义解析基准",
-                    "01_ear_transcript.md": "专职耳朵音频逐字稿",
-                    "02_eye_visual.md": "专职眼睛 PPT/板书记录",
-                }
-                desc = label_map.get(rel, f"超长自动切分段 ({p.name})" if rel.startswith("parts/") else p.name)
+                prio = order_priority.get(rel, 9)
+                desc = label_map.get(rel, p.name)
             items.append(
                 {
                     "rel": rel,
@@ -1353,7 +1498,14 @@ class Course2NotionAPI:
         for d in sorted(out_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
             if not d.is_dir() or d.name.startswith("."):
                 continue
-            st = load_json(d / "status.json")
+            # Upgrade folders made by v4.5.1 or earlier only when the History tab
+            # is opened; new exports are already in the Chinese layout.
+            try:
+                outnames.migrate_legacy_output_dir(d)
+                ensure_usage_guide(d)
+            except Exception:
+                pass
+            st = outnames.load_output_status(d)
             stats = st.get("stats", {})
             entries.append(
                 {
@@ -1646,6 +1798,7 @@ HTML_UI = r"""<!DOCTYPE html>
   .q-paused  { background: #ede9fe; color: #6d28d9; }
   .q-done    { background: var(--green-soft); color: #047857; }
   .q-error   { background: var(--red-soft); color: #b91c1c; }
+  .queue-error { font-size: 11.5px; color: #b91c1c; background: var(--red-soft); border-radius: 8px; padding: 6px 9px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; max-height: 104px; overflow: auto; user-select: text; }
   .btn-danger { background: #fff1f2; color: #be123c; border: 1px solid #fecdd3; }
   .btn-danger:hover:not(:disabled) { background: #ffe4e6; border-color: #fda4af; }
   .group-card { background: white; border: 1px solid var(--border); border-radius: 13px; overflow: hidden; }
@@ -1783,6 +1936,18 @@ HTML_UI = r"""<!DOCTYPE html>
 
   <!-- WORK TAB -->
   <div id="viewWork">
+    <div class="card hidden" id="notifyNotice" style="margin-bottom:14px; border-color:rgba(79,70,229,0.18); background:#eef2ff;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+        <div style="font-size:12.5px; line-height:1.6; color:#4338ca;">
+          <b>🔔 完成通知还是脚本图标？</b> 因为 macOS 还没有允许 Course2Notion 发通知。允许后会改用带 C2N 图标的软件通知（只会请求一次）。
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-primary btn-xs" id="btnAskNotify" onclick="askNotificationPermission()">请求通知权限</button>
+          <button class="btn btn-secondary btn-xs" onclick="openNotificationSettings()">打开系统通知设置</button>
+        </div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="dropzone" id="dropzone" onclick="pickFiles()">
         <div style="font-size:32px;">📥</div>
@@ -2339,14 +2504,21 @@ HTML_UI = r"""<!DOCTYPE html>
       const [label, cls] = map[q.status] || ['未知', 'q-pending'];
       const row = document.createElement('div');
       row.className = 'queue-row';
+      const errorHtml = q.status === 'error'
+        ? `<div class="queue-error"><b>失败原因：</b>${esc(q.error || '未知错误（没有记录到错误信息）')}</div>`
+        : '';
       row.innerHTML = `
-        <div class="file-left">
-          <span class="kind-tag ${cls}">${label}${(q.status === 'running' || q.status === 'paused') ? ' ' + q.progress + '%' : ''}</span>
-          ${q.sequence ? `<span class="kind-tag q-pending" title="队列顺序号，同时用于输出文件夹前缀">#${String(q.sequence).padStart(2, '0')}</span>` : ''}
-          <span class="file-name">${esc(q.title)}</span>
-          <span class="file-meta">${q.doc_paths.length ? '+ ' + q.doc_paths.length + ' 份讲义' : ''}</span>
+        <div style="display:flex; flex-direction:column; gap:6px; flex:1; min-width:0;">
+          <div class="file-left">
+            <span class="kind-tag ${cls}">${label}${(q.status === 'running' || q.status === 'paused') ? ' ' + q.progress + '%' : ''}</span>
+            ${q.sequence ? `<span class="kind-tag q-pending" title="队列顺序号，同时用于输出文件夹前缀">#${String(q.sequence).padStart(2, '0')}</span>` : ''}
+            <span class="file-name">${esc(q.title)}</span>
+            <span class="file-meta">${q.doc_paths.length ? '+ ' + q.doc_paths.length + ' 份讲义' : ''}</span>
+          </div>
+          ${errorHtml}
         </div>
-        <div style="display:flex; gap:6px;">
+        <div style="display:flex; gap:6px; flex-shrink:0;">
+          ${q.status === 'error' ? `<button class="btn btn-primary btn-xs" onclick="retryQueueItem('${q.id}')">🔄 重试</button>` : ''}
           ${q.output_dir ? `<button class="btn btn-secondary btn-xs" onclick="window.pywebview.api.open_in_finder('${escJs(q.output_dir)}')">📂 打开</button>` : ''}
           ${q.status === 'running' ? `<button class="btn btn-secondary btn-xs" onclick="togglePauseJob()">⏸ 暂停</button>` : ''}
           ${q.status === 'paused' ? `<button class="btn btn-primary btn-xs" onclick="togglePauseJob()">▶ 继续</button>` : ''}
@@ -2356,6 +2528,24 @@ HTML_UI = r"""<!DOCTYPE html>
       list.appendChild(row);
     });
   }
+
+  async function refreshNotificationNotice() {
+    try {
+      const st = await window.pywebview.api.get_notification_status();
+      const box = document.getElementById('notifyNotice');
+      if (!box) return;
+      if (st && st.ready) box.classList.add('hidden'); else box.classList.remove('hidden');
+      const ask = document.getElementById('btnAskNotify');
+      if (ask) ask.classList.toggle('hidden', !!st && st.status === 1);
+    } catch (e) {}
+  }
+  async function askNotificationPermission() {
+    await window.pywebview.api.request_notification_permission();
+    showToast('🔔 若系统弹出通知权限窗口，请点「允许」；若没弹出，请点「打开系统通知设置」开启 Course2Notion');
+    setTimeout(refreshNotificationNotice, 1500);
+    setTimeout(refreshNotificationNotice, 4000);
+  }
+  function openNotificationSettings() { window.pywebview.api.open_notification_settings(); }
 
   async function pickFiles() {
     const res = await window.pywebview.api.pick_files();
@@ -2434,6 +2624,16 @@ HTML_UI = r"""<!DOCTYPE html>
     if (!pollTimer) { pollTimer = setInterval(pollJob, 700); pollJob(); }
   }
   async function clearFinishedQueue() { renderQueue(await window.pywebview.api.clear_finished_queue()); }
+  async function retryQueueItem(id) {
+    const res = await window.pywebview.api.retry_queue_item(id);
+    if (!res.ok) return showToast('❌ ' + res.error);
+    renderQueue(res.queue || []);
+    document.getElementById('progressCard').classList.remove('hidden');
+    document.getElementById('errorBanner').classList.add('hidden');
+    if (!pollTimer) pollTimer = setInterval(pollJob, 700);
+    pollJob();
+    showToast('🔄 已开始重试，之前已完成的步骤会自动复用');
+  }
   async function clearQueue() {
     if (!confirm('确定清空全部任务吗？\n暂停中 / 运行中的任务会立即停止，排队中的任务也会移除；已输出的文件不会被删除。')) return;
     const res = await window.pywebview.api.clear_queue();
@@ -2472,6 +2672,10 @@ HTML_UI = r"""<!DOCTYPE html>
   async function pollJob() {
     const job = await window.pywebview.api.get_job_status();
     renderQueue(job.queue || []);
+    if (job.notifications_ready !== undefined) {
+      const notice = document.getElementById('notifyNotice');
+      if (notice) notice.classList.toggle('hidden', !!job.notifications_ready);
+    }
     const pauseBtn = document.getElementById('btnPauseQueue');
     if (pauseBtn) {
       if (job.queue_running) {
@@ -2512,7 +2716,7 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('claimCard').classList.remove('hidden');
     document.getElementById('claimDirLabel').textContent = outDir;
     document.getElementById('btnOpenFinder').onclick = () => window.pywebview.api.open_in_finder(outDir);
-    const promptItem = items.find(i => i.rel === '03_chatgpt_prompt.md');
+    const promptItem = items.find(i => i.rel === '05_AI整理提示词.md' || i.rel === '03_chatgpt_prompt.md');
     document.getElementById('btnCopyPrompt').onclick = () => { if (promptItem) copyFile(promptItem.path); };
     const grid = document.getElementById('deliverGrid');
     grid.innerHTML = items.map(item => `
@@ -2578,7 +2782,7 @@ HTML_UI = r"""<!DOCTYPE html>
               <strong style="font-size:12.5px;">✨ 选择笔记 Skill + 多模型一键直出（勾选多个自动并排对比）</strong>
               <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
                 <select id="histSkill-${idx}" style="border:1px solid var(--border); border-radius:8px; padding:5px 8px; font-size:11.5px; background:white; max-width:220px;">${skillOptsHtml}</select>
-                <button class="btn btn-secondary btn-xs" onclick="exportPromptOnly(${idx}, '${escJs(entry.path)}')" title="仅将所选 Skill 渲染为 03_chatgpt_prompt.md 写入该文件夹（零 API 消耗）">📝 导出提示词模板</button>
+                <button class="btn btn-secondary btn-xs" onclick="exportPromptOnly(${idx}, '${escJs(entry.path)}')" title="仅将所选 Skill 生成或更新为 05_AI整理提示词.md（零 API 消耗）">📝 导出提示词模板</button>
                 <button class="btn btn-primary btn-xs" id="btnGen-${idx}" onclick="runMultiModel(${idx}, '${escJs(entry.path)}', '${escJs(entry.name)}')">⚡ 一键生成 / 对比</button>
               </div>
             </div>
@@ -2593,7 +2797,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const skillId = (document.getElementById(`histSkill-${idx}`) || {}).value || '';
     const res = await window.pywebview.api.export_prompt_template(outDir, skillId);
     if (!res.ok) return showToast('❌ ' + res.error);
-    showToast(`✅ 已导出 03_chatgpt_prompt.md 到文件夹（${res.chars.toLocaleString()} 字，零 API 消耗）`);
+    showToast(`✅ 已生成 ${res.name || '05_AI整理提示词.md'}（${res.chars.toLocaleString()} 字，零 API 消耗）`);
     refreshHistory();
   }
 
@@ -2853,6 +3057,7 @@ HTML_UI = r"""<!DOCTYPE html>
     await refreshSkills();
     renderStaged(await window.pywebview.api.get_staged_groups());
     renderQueue(await window.pywebview.api.get_queue());
+    refreshNotificationNotice();
     const s = await window.pywebview.api.get_settings();
     if (s.diarization_mode) {
       document.getElementById('workSceneMode').value = s.diarization_mode;

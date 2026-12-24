@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -14,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import gui_app
+import output_names as outnames
 from config import Settings
 from exporter import build_delivery_package
 from media_processor import MediaArtifacts, VideoChunk
@@ -82,9 +84,9 @@ class QueueFeatureTests(unittest.TestCase):
             out = Path(output_dir)
             out.mkdir(parents=True, exist_ok=True)
             for name, src in (
-                ("00_teacher_docx.md", docx_md_path),
-                ("01_ear_transcript.md", ear_md_path),
-                ("02_eye_visual.md", eye_md_path),
+                (outnames.TEACHER_HANDOUT, docx_md_path),
+                (outnames.EAR_TRANSCRIPT, ear_md_path),
+                (outnames.EYE_VISUAL, eye_md_path),
             ):
                 (out / name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
             return out
@@ -175,9 +177,9 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertEqual(dirs[1].name.split("_")[1], "02")
         self.assertIn("第1节", dirs[0].name)
         self.assertIn("第2节", dirs[1].name)
-        self.assertTrue((dirs[0] / "00_teacher_docx.md").exists())
-        self.assertIn("笔记1.pdf", (dirs[0] / "00_teacher_docx.md").read_text(encoding="utf-8"))
-        self.assertIn("笔记2.pdf", (dirs[1] / "00_teacher_docx.md").read_text(encoding="utf-8"))
+        self.assertTrue((dirs[0] / outnames.TEACHER_HANDOUT).exists())
+        self.assertIn("笔记1.pdf", (dirs[0] / outnames.TEACHER_HANDOUT).read_text(encoding="utf-8"))
+        self.assertIn("笔记2.pdf", (dirs[1] / outnames.TEACHER_HANDOUT).read_text(encoding="utf-8"))
         self.assertEqual(api.get_job_status()["status"], "done")
 
     def test_delete_active_task_cancels_and_worker_stops_cleanly(self):
@@ -225,6 +227,56 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertTrue(undo["ok"])
         self.assertEqual(len(undo["queue"]), 2)
         self.assertEqual([q["status"] for q in undo["queue"]], ["pending", "pending"])
+
+    def test_failed_task_shows_error_and_retry_resumes_to_done(self):
+        api = gui_app.Course2NotionAPI()
+        doc, video = self._make_inputs("笔记R.pdf", "第R节.mp4")
+        api.add_paths([doc, video])
+        api.enqueue_staged()
+        task_id = api.get_queue()[0]["id"]
+        good_eye = gui_app.analyze_eye
+
+        def bad_eye(*args, **kwargs):
+            raise RuntimeError("模拟失败：Gemini 429 限流，免费模型池均暂忙")
+
+        gui_app.analyze_eye = bad_eye
+        self.assertTrue(api.start_job()["ok"])
+        self.assertTrue(self._wait_until(lambda: api.get_queue()[0]["status"] == "error", 4.0))
+        self.assertTrue(self._wait_until(lambda: not api.get_job_status()["queue_running"], 2.0))
+        q = api.get_queue()[0]
+        self.assertIn("模拟失败：Gemini 429 限流", q["error"])
+        self.assertEqual(q["output_dir"], "")  # no misleading Open button for an unfinished folder
+        self.assertEqual(api.get_job_status()["status"], "error")
+
+        gui_app.analyze_eye = good_eye
+        res = api.retry_queue_item(task_id)
+        self.assertTrue(res["ok"])
+        self.assertTrue(self._wait_until(lambda: api.get_queue()[0]["status"] == "done", 6.0))
+        self.assertTrue(self._wait_until(lambda: not api.get_job_status()["queue_running"], 2.0))
+        q = api.get_queue()[0]
+        self.assertEqual(q["error"], "")
+        self.assertTrue(Path(q["output_dir"]).exists())
+        self.assertTrue((Path(q["output_dir"]) / outnames.TEACHER_HANDOUT).exists())
+
+    def test_retry_reuses_matching_cache_after_restart(self):
+        api = gui_app.Course2NotionAPI()
+        work = Path(self.tmp.name) / "work"
+        old = work / "02_第3 节_127 分钟"
+        old.mkdir(parents=True)
+        (old / "cache").mkdir()
+        (old / "cache" / "01_ear_transcript.md").write_text("缓存逐字稿", encoding="utf-8")
+        video = "/tmp/第3 节_127 分钟.mp4"
+        docs = ["/tmp/讲义1.pdf", "/tmp/讲义2.pdf"]
+        (old / "status.json").write_text(
+            json.dumps({"source_video": video, "source_docs": docs}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        default = work / "04_第3 节_127 分钟"
+        chosen = api._resolve_work_root(default, "第3 节_127 分钟", Path(video), [Path(x) for x in docs])
+        self.assertEqual(chosen, old)
+        # Different source files must not reuse another lesson's cache.
+        other = api._resolve_work_root(default, "第3 节_127 分钟", Path("/tmp/另一个视频.mp4"), [Path(x) for x in docs])
+        self.assertEqual(other, default)
 
     def test_second_batch_with_doc_first_starts_next_group(self):
         api = gui_app.Course2NotionAPI()
@@ -280,8 +332,96 @@ class QueueFeatureTests(unittest.TestCase):
             output_dir=out,
         )
         self.assertEqual(result, out)
-        self.assertTrue((out / "04_merged_pack.md").exists())
-        self.assertFalse((out / "03_chatgpt_prompt.md").exists())
+        self.assertTrue((out / outnames.TEACHER_HANDOUT).exists())
+        self.assertTrue((out / outnames.EAR_TRANSCRIPT).exists())
+        self.assertTrue((out / outnames.EYE_VISUAL).exists())
+        self.assertTrue((out / outnames.MERGED_PACK).exists())
+        self.assertTrue((out / outnames.USAGE_GUIDE).exists())
+        self.assertFalse((out / outnames.AI_PROMPT).exists())
+        self.assertFalse((out / "status.json").exists())
+        self.assertTrue(outnames.status_path(out).exists())
+        guide = (out / outnames.USAGE_GUIDE).read_text(encoding="utf-8")
+        self.assertIn("老师原版讲义", guide)
+        self.assertIn("课堂录音逐字稿", guide)
+        self.assertIn("课堂画面板书", guide)
+        self.assertIn("推荐怎么用", guide)
+        self.assertIn("纯转录模式", guide)
+
+    def test_exporter_splits_into_chinese_parts_and_prompt_uses_new_names(self):
+        root = Path(self.tmp.name)
+        docs = root / "doc.md"; docs.write_text("老师讲义" * 200, encoding="utf-8")
+        ear = root / "ear.md"; ear.write_text("录音逐字稿" * 200, encoding="utf-8")
+        eye = root / "eye.md"; eye.write_text("画面板书" * 200, encoding="utf-8")
+        tmp_dir = root / "tmp"; tmp_dir.mkdir()
+        self.settings.max_merged_chars = 600
+        out = root / "output" / "20261224_08_分段课程"
+        build_delivery_package(
+            lesson_name="分段课程",
+            total_duration=12.0,
+            docx_md_path=docs,
+            ear_md_path=ear,
+            eye_md_path=eye,
+            status_data={"lesson_name": "分段课程"},
+            settings=self.settings,
+            tmp_dir=tmp_dir,
+            keep_tmp=True,
+            skill_id="builtin_de_b1_sprint",  # built-in skill with FILE_LIST placeholder
+            output_dir=out,
+        )
+        part_dir = out / outnames.SPLIT_DIR
+        parts = sorted(part_dir.glob("*.md"))
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertIn("第1部分_共", parts[0].name)
+        self.assertIn("第2部分_共", parts[1].name)
+        prompt = (out / outnames.AI_PROMPT).read_text(encoding="utf-8")
+        self.assertIn(outnames.TEACHER_HANDOUT, prompt)
+        self.assertIn(outnames.MERGED_PACK, prompt)
+        self.assertIn(parts[0].name, prompt)
+        self.assertNotIn("00_teacher_docx.md", prompt)
+        self.assertNotIn("parts/part1.md", prompt)
+        self.assertIn("超长分段", (out / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
+
+    def test_migrate_legacy_output_and_history_scan(self):
+        api = gui_app.Course2NotionAPI()
+        out_root = Path(self.tmp.name) / "output"
+        legacy = out_root / "20261224_09_旧版课程"
+        (legacy / "parts").mkdir(parents=True)
+        (legacy / outnames.LEGACY_TEACHER_HANDOUT).write_text("讲义", encoding="utf-8")
+        (legacy / outnames.LEGACY_EAR_TRANSCRIPT).write_text("录音", encoding="utf-8")
+        (legacy / outnames.LEGACY_EYE_VISUAL).write_text("板书", encoding="utf-8")
+        (legacy / outnames.LEGACY_MERGED_PACK).write_text("合并", encoding="utf-8")
+        (legacy / outnames.LEGACY_AI_PROMPT).write_text("提示词", encoding="utf-8")
+        (legacy / "parts" / "part1.md").write_text("分段1", encoding="utf-8")
+        (legacy / "parts" / "part2.md").write_text("分段2", encoding="utf-8")
+        (legacy / "05_notion_note_TestModel.md").write_text("笔记", encoding="utf-8")
+        (legacy / "status.json").write_text('{"lesson_name":"旧版课程","stats":{"duration_human":"10m","merged_chars":2,"split_parts":["parts/part1.md","parts/part2.md"]}}', encoding="utf-8")
+
+        hist = api.list_history()
+        self.assertEqual(len(hist), 1)
+        entry = hist[0]
+        rels = [d["rel"] for d in entry["deliverables"]]
+        self.assertIn(outnames.USAGE_GUIDE, rels)
+        self.assertIn(outnames.TEACHER_HANDOUT, rels)
+        self.assertIn(outnames.MERGED_PACK, rels)
+        self.assertIn(outnames.AI_PROMPT, rels)
+        self.assertIn(outnames.AI_NOTE_PREFIX + "TestModel.md", rels)
+        self.assertIn(outnames.split_part_relpath(1, 2), rels)
+        self.assertFalse((legacy / "status.json").exists())
+        self.assertFalse((legacy / "parts").exists())
+        st = outnames.load_output_status(legacy)
+        self.assertEqual(st["stats"]["split_parts"], [outnames.split_part_relpath(1, 2), outnames.split_part_relpath(2, 2)])
+        self.assertEqual(st["output_layout"], "chinese-v1")
+
+    def test_localize_prompt_text_for_legacy_skill(self):
+        text = "先看 `00_teacher_docx.md`、`01_ear_transcript.md`、`02_eye_visual.md`、`04_merged_pack.md`、`03_chatgpt_prompt.md`，分段是 `parts/part1.md`。"
+        out = outnames.localize_prompt_text(text, total_parts=3)
+        self.assertIn("01_老师原版讲义.md", out)
+        self.assertIn("02_课堂录音逐字稿.md", out)
+        self.assertIn("03_课堂画面板书.md", out)
+        self.assertIn("04_三份材料合并版.md", out)
+        self.assertIn("05_AI整理提示词.md", out)
+        self.assertIn("06_超长分段_分批发给AI/第1部分_共3部分.md", out)
+        self.assertNotIn("00_teacher_docx.md", out)
 
 
 class RunGateProcessTests(unittest.TestCase):

@@ -149,8 +149,8 @@ def parse_docx_to_markdown(
 
     if docx_path is None:
         content = (
-            "# 官方随堂讲义 (00_teacher_docx)\n\n"
-            "> 本次运行未提供配套 `.docx` 课堂笔记，请以 `01_ear_transcript.md` 与 `02_eye_visual.md` 为准。\n"
+            "# 老师原版讲义\n\n"
+            "> 本次运行没有提供配套的 Word / PDF / PPT 讲义；请以《课堂录音逐字稿》和《课堂画面板书》为准。\n"
         )
         output_md_path.write_text(content, encoding="utf-8")
         return content
@@ -160,7 +160,7 @@ def parse_docx_to_markdown(
 
     doc = Document(str(docx_path))
     lines: list[str] = [
-        f"# 官方随堂讲义：{docx_path.name}",
+        f"# 老师原版讲义：{docx_path.name}",
         "",
         f"> 来源文件：`{docx_path}`",
         "> 说明：本文件按 Word 原文档段落与表格出现顺序完整解析，作为德语拼写、语法表与教材原句的最高基准。",
