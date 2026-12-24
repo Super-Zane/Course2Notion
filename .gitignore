@@ -10,3 +10,6 @@ inbox/
 bin/
 dist/
 .DS_Store
+
+!assets/Course2NotionNotifier.app/
+!assets/Course2NotionNotifier.app/**

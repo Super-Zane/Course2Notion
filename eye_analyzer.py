@@ -11,6 +11,7 @@ from google import genai
 from google.genai import types
 
 from config import Settings
+from run_control import interruptible_sleep, wait_if_paused
 from media_processor import VideoChunk
 from utils import console, format_duration_human, format_timestamp
 
@@ -89,6 +90,7 @@ def _wait_for_file_active(
 ) -> Any:
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
+        wait_if_paused()
         info = client.files.get(name=file_name)
         state = getattr(info, "state", None)
         state_name = getattr(state, "name", str(state)).upper() if state else "UNKNOWN"
@@ -96,7 +98,7 @@ def _wait_for_file_active(
             return info
         if state_name == "FAILED":
             raise RuntimeError(f"Gemini 文件处理失败: {file_name} (state=FAILED)")
-        time.sleep(3.0)
+        interruptible_sleep(3.0)
     raise TimeoutError(f"等待 Gemini 文件变为 ACTIVE 超时 ({timeout_seconds}s): {file_name}")
 
 
@@ -109,6 +111,7 @@ def _analyze_single_chunk(
     Upload one muted video chunk, run Gemini with instant failover on 429/503/empty,
     and always delete remote file. Returns (text, used_model, updated_model_order).
     """
+    wait_if_paused()
     console.print(
         f"[cyan]👁️ [Gemini] 上传静音分片 {chunk.index:02d}:[/cyan] {chunk.path.name}"
     )
@@ -116,6 +119,7 @@ def _analyze_single_chunk(
     file_name = uploaded.name
 
     try:
+        wait_if_paused()
         active_file = _wait_for_file_active(client, file_name)
         last_error: Exception | None = None
         current_order = list(models)
@@ -126,6 +130,7 @@ def _analyze_single_chunk(
         for round_idx in range(1, 3):
             failed_this_round: List[str] = []
             for model_name in list(current_order):
+                wait_if_paused()
                 try:
                     console.print(
                         f"[cyan]👁️ [Gemini] 分片 {chunk.index:02d} 调用模型[/cyan] "
@@ -140,6 +145,7 @@ def _analyze_single_chunk(
                         ),
                     )
                     text = (response.text or "").strip()
+                    wait_if_paused()
                     if not text:
                         raise RuntimeError(f"模型 {model_name} 返回空内容")
                     console.print(
@@ -169,7 +175,7 @@ def _analyze_single_chunk(
                 console.print(
                     "[yellow]⏳ 模型池第一轮均暂忙，等待 8s 后进行第二轮快速重试...[/yellow]"
                 )
-                time.sleep(8.0)
+                interruptible_sleep(8.0)
 
         raise RuntimeError(
             f"所有 Gemini 免费层模型均调用失败 (分片 {chunk.index:02d}, models={models}): {last_error}"
@@ -352,6 +358,7 @@ def analyze_eye(
     active_models = [custom_model] if (custom_prov and custom_prov.get("protocol") == "gemini") else list(settings.gemini_eye_models)
 
     for chunk in chunks:
+        wait_if_paused()
         part_cache = cache_dir / f"eye_part{chunk.index:02d}.md"
         part_meta_cache = cache_dir / f"eye_part{chunk.index:02d}.model.txt"
 

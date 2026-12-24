@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List
 
 from config import Settings
+from run_control import TaskCancelled, get_gate, wait_if_paused
 from utils import console, format_duration_human, load_json, save_json
 
 
@@ -31,6 +32,7 @@ class MediaArtifacts:
 
 def probe_duration(video_path: Path) -> float:
     """Return exact media duration in seconds using ffprobe."""
+    wait_if_paused()
     cmd = [
         "ffprobe",
         "-v",
@@ -50,9 +52,58 @@ def probe_duration(video_path: Path) -> float:
 
 
 def _run_ffmpeg(cmd: List[str], label: str) -> None:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    """Run FFmpeg while honouring queue pause/resume/delete.
+
+    FFmpeg runs in its own process group.  On pause the group receives SIGSTOP,
+    on resume SIGCONT and on task deletion SIGTERM, so even long media jobs
+    react immediately rather than waiting for FFmpeg to finish.
+    """
+    gate = get_gate()
+    if gate is not None:
+        gate.wait_if_paused()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    registered = False
+    try:
+        if gate is not None:
+            gate.register_process(proc)
+            registered = True
+        while True:
+            try:
+                _stdout, stderr = proc.communicate(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                if gate is not None and gate.cancelled:
+                    gate.terminate_process(proc)
+                    try:
+                        proc.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    raise TaskCancelled("任务已取消")
+    except TaskCancelled:
+        raise
+    finally:
+        if proc.poll() is None:
+            # Cancelled or interrupted mid-encode: never leave an orphan FFmpeg.
+            if gate is not None:
+                gate.terminate_process(proc)
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if gate is not None and registered:
+            gate.unregister_process(proc)
+    if gate is not None:
+        gate.wait_if_paused()
     if proc.returncode != 0:
-        err_tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
+        err_tail = "\n".join((stderr or "").strip().splitlines()[-15:])
         raise RuntimeError(f"FFmpeg 失败 [{label}] (code={proc.returncode}):\n{err_tail}")
 
 

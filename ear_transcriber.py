@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Tuple
 import httpx
 
 from config import Settings
+from run_control import interruptible_sleep, wait_if_paused
 from utils import console, format_timestamp
 
 ASSEMBLYAI_BASE = "https://api.assemblyai.com/v2"
@@ -107,13 +108,14 @@ def _request_with_retry(
     delay = 3.0
     last_exc: Exception | None = None
     for attempt in range(1, max_retries + 1):
+        wait_if_paused()
         try:
             resp = client.request(method, url, **kwargs)
             if resp.status_code in (429, 500, 502, 503, 504):
                 console.print(
                     f"[yellow]⚠️ ASR 请求返回 HTTP {resp.status_code} (第 {attempt}/{max_retries} 次)，{delay:.0f}s 后重试...[/yellow]"
                 )
-                time.sleep(delay)
+                interruptible_sleep(delay)
                 delay *= 2
                 continue
             return resp
@@ -122,7 +124,7 @@ def _request_with_retry(
             console.print(
                 f"[yellow]⚠️ ASR 网络波动 ({exc}) (第 {attempt}/{max_retries} 次)，{delay:.0f}s 后重试...[/yellow]"
             )
-            time.sleep(delay)
+            interruptible_sleep(delay)
             delay *= 2
     if last_exc:
         raise last_exc
@@ -191,6 +193,7 @@ def _transcribe_assemblyai(
         poll_interval = 4.0
         result_json: Dict[str, Any] = {}
         while True:
+            wait_if_paused()
             poll_resp = _request_with_retry(client, "GET", poll_url, headers=headers)
             if poll_resp.status_code >= 400:
                 raise RuntimeError(
@@ -204,7 +207,7 @@ def _transcribe_assemblyai(
                 raise RuntimeError(
                     f"AssemblyAI 转录报错: {result_json.get('error', 'unknown error')}"
                 )
-            time.sleep(poll_interval)
+            interruptible_sleep(poll_interval)
             poll_interval = min(10.0, poll_interval + 1.0)
 
         # 4. Prefer speaker-diarized utterances when speaker_labels is enabled

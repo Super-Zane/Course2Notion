@@ -57,11 +57,16 @@ def build_delivery_package(
     tmp_dir: Path,
     keep_tmp: bool = False,
     skill_id: str | None = None,
+    output_dir: Path | None = None,
 ) -> Path:
-    """Create output/<YYYYMMDD>_<video_stem>/ with all deliverables."""
+    """Create output/<YYYYMMDD>_<video_stem>/ with all deliverables.
+
+    ``output_dir`` lets the GUI pass an already allocated, sequence-prefixed
+    folder (e.g. 20261224_01_第1节) so queued lessons never collide.
+    """
     date_prefix = datetime.now().strftime("%Y%m%d")
     safe_stem = sanitize_filename(lesson_name)
-    out_dir = settings.output_dir / f"{date_prefix}_{safe_stem}"
+    out_dir = Path(output_dir) if output_dir is not None else settings.output_dir / f"{date_prefix}_{safe_stem}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1-3. Copy the three core source markdown files

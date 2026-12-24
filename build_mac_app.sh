@@ -18,7 +18,7 @@ mkdir -p "$APP_PATH/Contents/Resources/app"
 mkdir -p "$APP_PATH/Contents/Resources/bin"
 
 # 1. Copy clean application source into bundle
-for pyfile in main.py gui_app.py config.py utils.py providers.py skills.py icloud_locator.py doc_parser.py media_processor.py ear_transcriber.py eye_analyzer.py exporter.py note_synthesizer.py notion_sync.py; do
+for pyfile in main.py gui_app.py config.py utils.py run_control.py providers.py skills.py icloud_locator.py doc_parser.py media_processor.py ear_transcriber.py eye_analyzer.py exporter.py note_synthesizer.py notion_sync.py; do
   if [[ -f "$PROJECT_DIR/$pyfile" ]]; then
     cp "$PROJECT_DIR/$pyfile" "$APP_PATH/Contents/Resources/app/"
   fi
@@ -118,6 +118,16 @@ if [[ -f "$ICON_ICNS" ]]; then
   cp "$ICON_ICNS" "$APP_PATH/Contents/Resources/AppIcon.icns"
 fi
 
+# 5b. Bundle the C2N-icon notification helper (custom terminal-notifier copy)
+NOTIFIER_SRC="$PROJECT_DIR/assets/Course2NotionNotifier.app"
+NOTIFIER_DST="$APP_PATH/Contents/Resources/Course2NotionNotifier.app"
+if [[ -d "$NOTIFIER_SRC" ]]; then
+  rm -rf "$NOTIFIER_DST"
+  cp -R "$NOTIFIER_SRC" "$NOTIFIER_DST"
+  codesign --force --deep --sign - "$NOTIFIER_DST"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$NOTIFIER_DST"
+fi
+
 # 6. Write Info.plist
 cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -141,9 +151,9 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>4.4.4</string>
+  <string>4.5.0</string>
   <key>CFBundleVersion</key>
-  <string>10</string>
+  <string>15</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -178,12 +188,12 @@ echo "✅ 已打包独立版 Course2Notion.app: $APP_PATH"
 
 if [[ "$MAKE_DMG" == "--dmg" ]]; then
   DMG_STAGE="$PROJECT_DIR/work/_dmg_stage"
-  DMG_OUT="$OUT_DIR/Course2Notion-v4.4.4-arm64.dmg"
+  DMG_OUT="$OUT_DIR/Course2Notion-v4.5.0-arm64.dmg"
   rm -rf "$DMG_STAGE" "$DMG_OUT"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_PATH" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "Course2Notion v4.4.4" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  hdiutil create -volname "Course2Notion v4.5.0" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
   rm -rf "$DMG_STAGE"
   echo "💿 已生成 macOS 安装包: $DMG_OUT"
 fi

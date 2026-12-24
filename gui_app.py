@@ -13,12 +13,14 @@ Features:
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -39,6 +41,7 @@ from providers import (
     load_providers,
     upsert_provider,
 )
+from run_control import RunGate, TaskCancelled, set_gate, wait_if_paused
 from skills import (
     delete_custom_skill,
     list_all_skills,
@@ -58,6 +61,70 @@ from utils import (
 
 def _copy_to_clipboard(text: str) -> None:
     subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
+
+
+def _send_notification(title: str, message: str) -> None:
+    """Post a completion notification carrying the C2N icon.
+
+    ``osascript display notification`` always shows a generic system icon.
+    We therefore ship a tiny customised copy of terminal-notifier (same
+    executable, own bundle id + C2N AppIcon) inside Resources and use it when
+    available; the AppleScript path stays as a last-resort fallback.
+    """
+    app_base = Path(__file__).resolve().parent
+    notifier_candidates = [
+        app_base.parent / "Course2NotionNotifier.app" / "Contents" / "MacOS" / "terminal-notifier",
+        app_base / "assets" / "Course2NotionNotifier.app" / "Contents" / "MacOS" / "terminal-notifier",
+    ]
+    for binary in notifier_candidates:
+        if binary.exists():
+            try:
+                result = subprocess.run(
+                    [str(binary), "-title", title, "-message", message, "-group", "course2notion"],
+                    check=False,
+                    timeout=15,
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode == 0:
+                    return
+            except Exception:
+                pass
+    safe_msg = message.replace('"', '\\"').replace("\n", " ")
+    subprocess.run(
+        ["osascript", "-e", f'display notification "{safe_msg}" with title "{title}"'],
+        check=False,
+    )
+
+
+def _resolve_app_icon_path() -> Optional[Path]:
+    app_base = Path(__file__).resolve().parent
+    candidates = [
+        app_base.parent / "AppIcon.icns",          # packaged .app: Contents/Resources/AppIcon.icns
+        app_base / "assets" / "AppIcon.icns",      # source checkout
+        app_base / "assets" / "app_icon.png",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _apply_macos_dock_icon() -> None:
+    """Force the C2N icon on the Cocoa application even when launched via Python."""
+    if sys.platform != "darwin":
+        return
+    icon_path = _resolve_app_icon_path()
+    if icon_path is None:
+        return
+    try:
+        from AppKit import NSApplication, NSImage
+
+        image = NSImage.alloc().initWithContentsOfFile_(str(icon_path))
+        if image is not None:
+            NSApplication.sharedApplication().setApplicationIconImage_(image)
+    except Exception:
+        pass
 
 
 def _classify_path(p: Path) -> Optional[str]:
@@ -89,12 +156,21 @@ class Course2NotionAPI:
         self.window: Optional[webview.Window] = None
         self._lock = threading.Lock()
         self.staged_files: List[Dict[str, Any]] = []
+        # One group == one lesson (its video/audio plus any matching handouts).
+        # staged_files carries group_id; this list preserves group order.
+        self.staged_groups: List[Dict[str, Any]] = []
+        self.active_group_id: str = ""
         self.queue: List[Dict[str, Any]] = []
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
         self._queue_running = False
+        self._queue_paused = False
+        self._paused_headline = ""
+        self._gate: Optional[RunGate] = None
+        self._active_task_id = ""
+        self._next_sequence = 0
         self.job: Dict[str, Any] = {
-            "status": "idle",  # idle | running | done | error
+            "status": "idle",  # idle | running | paused | done | error
             "progress": 0,
             "headline": "准备就绪",
             "active_task_id": "",
@@ -136,17 +212,45 @@ class Course2NotionAPI:
                     break
 
     def _push_undo(self, label: str) -> None:
-        """Snapshot staged_files + queue before a mutating UI action for Cmd+Z undo."""
+        """Snapshot staged files/groups + queue before a mutating action for Cmd+Z undo."""
         with self._lock:
             snap = {
                 "label": label,
                 "staged_files": json.loads(json.dumps(self.staged_files)),
+                "staged_groups": json.loads(json.dumps(self.staged_groups)),
+                "active_group_id": self.active_group_id,
                 "queue": json.loads(json.dumps(self.queue)),
             }
             self._undo_stack.append(snap)
             if len(self._undo_stack) > 30:
                 self._undo_stack.pop(0)
             self._redo_stack.clear()
+
+    def _restore_queue_snapshot(self, snapshot_queue: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep the live worker's task; turn other formerly active snapshots back to pending."""
+        active_items = [q for q in self.queue if q.get("status") in ("running", "paused")]
+        active_ids = {q["id"] for q in active_items}
+        restored: List[Dict[str, Any]] = []
+        for raw in snapshot_queue:
+            q = json.loads(json.dumps(raw))
+            if q.get("id") in active_ids:
+                continue
+            if q.get("status") in ("running", "paused"):
+                q["status"] = "pending"
+                q["progress"] = 0
+                q["error"] = ""
+            restored.append(q)
+        return active_items + restored
+
+    def _restore_staging_snapshot(self, snap: Dict[str, Any]) -> None:
+        self.staged_files = json.loads(json.dumps(snap.get("staged_files", [])))
+        self.staged_groups = json.loads(json.dumps(snap.get("staged_groups", [])))
+        self.active_group_id = snap.get("active_group_id", "")
+        group_ids = {g["id"] for g in self.staged_groups}
+        if self.staged_groups and self.active_group_id not in group_ids:
+            self.active_group_id = self.staged_groups[-1]["id"]
+        if not self.staged_groups:
+            self.active_group_id = ""
 
     def undo_action(self) -> Dict[str, Any]:
         with self._lock:
@@ -157,22 +261,18 @@ class Course2NotionAPI:
                 {
                     "label": prev["label"],
                     "staged_files": json.loads(json.dumps(self.staged_files)),
+                    "staged_groups": json.loads(json.dumps(self.staged_groups)),
+                    "active_group_id": self.active_group_id,
                     "queue": json.loads(json.dumps(self.queue)),
                 }
             )
-            self.staged_files = prev["staged_files"]
-            # Preserve any currently running queue item safely
-            running_items = [q for q in self.queue if q.get("status") == "running"]
-            if running_items:
-                running_ids = {q["id"] for q in running_items}
-                restored_q = [q for q in prev["queue"] if q.get("id") not in running_ids]
-                self.queue = running_items + restored_q
-            else:
-                self.queue = prev["queue"]
+            self._restore_staging_snapshot(prev)
+            self.queue = self._restore_queue_snapshot(prev["queue"])
             return {
                 "ok": True,
                 "label": prev["label"],
                 "files": json.loads(json.dumps(self.staged_files)),
+                "groups": self._groups_payload_unlocked(),
                 "queue": json.loads(json.dumps(self.queue)),
                 "can_undo": len(self._undo_stack) > 0,
             }
@@ -186,21 +286,18 @@ class Course2NotionAPI:
                 {
                     "label": nxt["label"],
                     "staged_files": json.loads(json.dumps(self.staged_files)),
+                    "staged_groups": json.loads(json.dumps(self.staged_groups)),
+                    "active_group_id": self.active_group_id,
                     "queue": json.loads(json.dumps(self.queue)),
                 }
             )
-            self.staged_files = nxt["staged_files"]
-            running_items = [q for q in self.queue if q.get("status") == "running"]
-            if running_items:
-                running_ids = {q["id"] for q in running_items}
-                restored_q = [q for q in nxt["queue"] if q.get("id") not in running_ids]
-                self.queue = running_items + restored_q
-            else:
-                self.queue = nxt["queue"]
+            self._restore_staging_snapshot(nxt)
+            self.queue = self._restore_queue_snapshot(nxt["queue"])
             return {
                 "ok": True,
                 "label": nxt["label"],
                 "files": json.loads(json.dumps(self.staged_files)),
+                "groups": self._groups_payload_unlocked(),
                 "queue": json.loads(json.dumps(self.queue)),
                 "can_undo": len(self._undo_stack) > 0,
             }
@@ -208,6 +305,78 @@ class Course2NotionAPI:
     # ------------------------------------------------------------------
     # File staging & Batch Queue APIs
     # ------------------------------------------------------------------
+    def _make_group(self, title: str = "") -> str:
+        gid = uuid.uuid4().hex[:8]
+        self.staged_groups.append({"id": gid, "title": title})
+        self.active_group_id = gid
+        return gid
+
+    def _ensure_active_group(self) -> str:
+        group_ids = [g["id"] for g in self.staged_groups]
+        if self.active_group_id in group_ids:
+            return self.active_group_id
+        if self.staged_groups:
+            self.active_group_id = self.staged_groups[-1]["id"]
+            return self.active_group_id
+        return self._make_group()
+
+    def _group_files(self, group_id: str) -> List[Dict[str, Any]]:
+        return [f for f in self.staged_files if f.get("group_id") == group_id]
+
+    def _group_display_title(self, group: Dict[str, Any]) -> str:
+        explicit = (group.get("title") or "").strip()
+        if explicit:
+            return explicit
+        files = self._group_files(group["id"])
+        for f in files:
+            if f.get("kind") in ("video", "audio"):
+                return Path(f["name"]).stem
+        if files:
+            return Path(files[0]["name"]).stem
+        return "下一节课"
+
+    def _groups_payload_unlocked(self) -> List[Dict[str, Any]]:
+        payload: List[Dict[str, Any]] = []
+        for idx, group in enumerate(self.staged_groups, start=1):
+            files = self._group_files(group["id"])
+            media = [f for f in files if f.get("kind") in ("video", "audio")]
+            docs = [f for f in files if f.get("kind") == "doc"]
+            payload.append(
+                {
+                    "id": group["id"],
+                    "index": idx,
+                    "title": self._group_display_title(group),
+                    "custom_title": bool((group.get("title") or "").strip()),
+                    "active": group["id"] == self.active_group_id,
+                    "has_media": bool(media),
+                    "media_count": len(media),
+                    "doc_count": len(docs),
+                    "files": json.loads(json.dumps(files)),
+                }
+            )
+        return payload
+
+    def get_staged_groups(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return self._groups_payload_unlocked()
+
+    def new_group(self) -> List[Dict[str, Any]]:
+        """Close the current lesson group and open an empty one for the next lesson."""
+        if self.staged_groups and not self._group_files(self.staged_groups[-1]["id"]):
+            return self.get_staged_groups()
+        self._push_undo("新建下一节分组")
+        with self._lock:
+            self._make_group()
+            return self._groups_payload_unlocked()
+
+    def rename_group(self, group_id: str, title: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            for group in self.staged_groups:
+                if group["id"] == group_id:
+                    group["title"] = (title or "").strip()
+                    break
+            return self._groups_payload_unlocked()
+
     def add_paths(self, raw_paths: List[str]) -> Dict[str, Any]:
         added = 0
         skipped: List[str] = []
@@ -227,6 +396,7 @@ class Course2NotionAPI:
             elif p.is_file() and not p.name.startswith("~$"):
                 expanded.append(p)
 
+        # Build entries first (still inside undo snapshot semantics).
         new_entries: List[Dict[str, Any]] = []
         for p in expanded:
             kind = _classify_path(p)
@@ -254,21 +424,49 @@ class Course2NotionAPI:
 
         if new_entries:
             self._push_undo(f"添加 {len(new_entries)} 个文件")
-            self.staged_files.extend(new_entries)
+            # If this drop brings a new video/audio while the active lesson
+            # already has media, the whole drop belongs to the next lesson
+            # (even when its handout is listed before its video).
+            if any(e["kind"] in ("video", "audio") for e in new_entries):
+                gid = self._ensure_active_group()
+                current_files = self._group_files(gid)
+                if any(f.get("kind") in ("video", "audio") for f in current_files):
+                    self._make_group()
+            for entry in new_entries:
+                gid = self._ensure_active_group()
+                current_files = self._group_files(gid)
+                current_has_media = any(f.get("kind") in ("video", "audio") for f in current_files)
+                # Dropping a second video/audio starts a new lesson group automatically.
+                if entry["kind"] in ("video", "audio") and current_has_media:
+                    gid = self._make_group()
+                entry["group_id"] = gid
+                self.staged_files.append(entry)
 
-        return {"files": self.staged_files, "added": added, "skipped": skipped}
+        with self._lock:
+            groups = self._groups_payload_unlocked()
+            files = json.loads(json.dumps(self.staged_files))
+        return {"files": files, "groups": groups, "added": added, "skipped": skipped}
 
     def remove_file(self, path: str) -> List[Dict[str, Any]]:
         if any(f["path"] == path for f in self.staged_files):
             self._push_undo(f"移除 {Path(path).name}")
             self.staged_files = [f for f in self.staged_files if f["path"] != path]
-        return self.staged_files
+            for group in list(self.staged_groups):
+                if not self._group_files(group["id"]):
+                    self.staged_groups = [g for g in self.staged_groups if g["id"] != group["id"]]
+                    if self.active_group_id == group["id"]:
+                        self.active_group_id = (
+                            self.staged_groups[-1]["id"] if self.staged_groups else ""
+                        )
+        return self.get_staged_groups()
 
     def clear_files(self) -> List[Dict[str, Any]]:
         if self.staged_files:
             self._push_undo(f"清空 {len(self.staged_files)} 个待选文件")
             self.staged_files = []
-        return self.staged_files
+            self.staged_groups = []
+            self.active_group_id = ""
+        return self.get_staged_groups()
 
     def get_staged_files(self) -> List[Dict[str, Any]]:
         return self.staged_files
@@ -286,8 +484,62 @@ class Course2NotionAPI:
             open_const, allow_multiple=True, file_types=file_types
         )
         if not result:
-            return {"files": self.staged_files, "added": 0, "skipped": []}
+            return {"files": self.staged_files, "groups": self.get_staged_groups(), "added": 0, "skipped": []}
         return self.add_paths(list(result))
+
+    def _init_sequence_counter(self) -> None:
+        """Continue numbering after existing tasks / today's already-created output folders."""
+        if self._next_sequence > 0:
+            return
+        highest = 0
+        for q in self.queue:
+            try:
+                highest = max(highest, int(q.get("sequence") or 0))
+            except (TypeError, ValueError):
+                pass
+        date_prefix = datetime.now().strftime("%Y%m%d")
+        out_root = self.settings.output_dir
+        try:
+            if out_root.exists():
+                for child in out_root.iterdir():
+                    m = re.match(rf"^{date_prefix}_(\d+)_", child.name)
+                    if m:
+                        highest = max(highest, int(m.group(1)))
+        except OSError:
+            pass
+        self._next_sequence = highest + 1
+
+    def _take_sequence(self) -> int:
+        self._init_sequence_counter()
+        seq = self._next_sequence
+        self._next_sequence += 1
+        return seq
+
+    def _allocate_output_dir(self, task: Dict[str, Any]) -> Path:
+        """Assign each queued lesson a stable, sequence-prefixed output folder."""
+        existing = task.get("output_dir")
+        if existing:
+            return Path(existing)
+        self._init_sequence_counter()
+        out_root = self.settings.output_dir
+        out_root.mkdir(parents=True, exist_ok=True)
+        date_prefix = datetime.now().strftime("%Y%m%d")
+        stem = sanitize_filename(task["title"]) or "lesson"
+        try:
+            seq = int(task.get("sequence") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        if seq <= 0:
+            seq = self._take_sequence()
+        while True:
+            candidate = out_root / f"{date_prefix}_{seq:02d}_{stem}"
+            if not candidate.exists():
+                break
+            seq += 1
+        self._next_sequence = max(self._next_sequence, seq + 1)
+        task["sequence"] = seq
+        task["output_dir"] = str(candidate)
+        return candidate
 
     def enqueue_staged(
         self,
@@ -297,86 +549,165 @@ class Course2NotionAPI:
         diarization_mode: str = "",
         auto_synthesize: bool = False,
     ) -> Dict[str, Any]:
-        """Convert staged files into 1 or more batch queue tasks (1 task per video/audio)."""
-        videos = [f["path"] for f in self.staged_files if f["kind"] == "video"]
-        audios = [f["path"] for f in self.staged_files if f["kind"] == "audio"]
-        docs = [f["path"] for f in self.staged_files if f["kind"] == "doc"]
-
-        if not videos and not audios and not docs:
+        """Convert each lesson group + its handouts into one ordered queue task."""
+        if not self.staged_files:
             return {"ok": False, "error": "请先拖入至少一个视频、音频或讲义文件"}
 
-        created: List[Dict[str, Any]] = []
-        media_list = [("video", v) for v in videos] + [("audio", a) for a in audios]
+        # Defensive: if old snapshots contain flat files without a group, wrap them.
+        if not self.staged_groups:
+            gid = self._make_group()
+            for f in self.staged_files:
+                f["group_id"] = gid
 
-        if not media_list:
-            # Document-only task
-            title = Path(docs[0]).stem
-            created.append(
-                {
-                    "id": uuid.uuid4().hex[:8],
-                    "title": title,
-                    "media_kind": "doc_only",
-                    "media_path": "",
-                    "doc_paths": list(docs),
-                    "force": bool(force),
-                    "keep_tmp": bool(keep_tmp),
-                    "skill_id": skill_id or self.settings.default_skill_id,
-                    "diarization_mode": diarization_mode or self.settings.diarization_mode,
-                    "auto_synthesize": bool(auto_synthesize),
-                    "status": "pending",
-                    "progress": 0,
-                    "output_dir": "",
-                    "error": "",
-                }
-            )
-        else:
-            # If multiple media files dropped together with docs, attach docs to each (or matching stem)
-            for kind, mpath in media_list:
-                mp = Path(mpath)
-                matched_docs = [d for d in docs if mp.stem.lower() in Path(d).stem.lower()]
-                assigned_docs = matched_docs if matched_docs else list(docs)
-                created.append(
+        created: List[Dict[str, Any]] = []
+
+        def base_task(title: str, gid: str) -> Dict[str, Any]:
+            return {
+                "id": uuid.uuid4().hex[:8],
+                "title": title,
+                "group_id": gid,
+                "sequence": self._take_sequence(),
+                "force": bool(force),
+                "keep_tmp": bool(keep_tmp),
+                "skill_id": skill_id or self.settings.default_skill_id,
+                "diarization_mode": diarization_mode or self.settings.diarization_mode,
+                "auto_synthesize": bool(auto_synthesize),
+                "status": "pending",
+                "progress": 0,
+                "output_dir": "",
+                "error": "",
+            }
+
+        for group in self.staged_groups:
+            files = self._group_files(group["id"])
+            if not files:
+                continue
+            media = [f for f in files if f["kind"] in ("video", "audio")]
+            docs = [f["path"] for f in files if f["kind"] == "doc"]
+            display_title = self._group_display_title(group)
+            if not media:
+                task = base_task(display_title, group["id"])
+                task.update(
                     {
-                        "id": uuid.uuid4().hex[:8],
-                        "title": mp.stem,
-                        "media_kind": kind,
-                        "media_path": mpath,
-                        "doc_paths": assigned_docs,
-                        "force": bool(force),
-                        "keep_tmp": bool(keep_tmp),
-                        "skill_id": skill_id or self.settings.default_skill_id,
-                    "diarization_mode": diarization_mode or self.settings.diarization_mode,
-                    "auto_synthesize": bool(auto_synthesize),
-                        "status": "pending",
-                        "progress": 0,
-                        "output_dir": "",
-                        "error": "",
+                        "media_kind": "doc_only",
+                        "media_path": "",
+                        "doc_paths": list(docs),
                     }
                 )
+                created.append(task)
+                continue
+
+            for mf in media:
+                mp = Path(mf["path"])
+                # A single group has exactly one media item in the normal flow and
+                # therefore owns all its handouts.  For legacy multi-media groups,
+                # prefer stem-matched docs and otherwise attach the group's docs.
+                if len(media) == 1:
+                    title = display_title
+                    assigned_docs = list(docs)
+                else:
+                    title = mp.stem
+                    matched = [d for d in docs if mp.stem.lower() in Path(d).stem.lower()]
+                    assigned_docs = matched or list(docs)
+                task = base_task(title, group["id"])
+                task.update(
+                    {
+                        "media_kind": mf["kind"],
+                        "media_path": mf["path"],
+                        "doc_paths": assigned_docs,
+                    }
+                )
+                created.append(task)
+
+        if not created:
+            return {"ok": False, "error": "请先拖入至少一个视频、音频或讲义文件"}
 
         self._push_undo(f"加入 {len(created)} 个任务到队列")
         with self._lock:
             self.queue.extend(created)
         self.staged_files = []
-        return {"ok": True, "added": len(created), "queue": self.get_queue()}
+        self.staged_groups = []
+        self.active_group_id = ""
+        return {
+            "ok": True,
+            "added": len(created),
+            "queue": self.get_queue(),
+            "groups": self.get_staged_groups(),
+        }
 
     def get_queue(self) -> List[Dict[str, Any]]:
         with self._lock:
             return json.loads(json.dumps(self.queue))
 
     def remove_queue_item(self, task_id: str) -> List[Dict[str, Any]]:
-        if any(q["id"] == task_id and q["status"] != "running" for q in self.queue):
-            self._push_undo("移出队列任务")
-            with self._lock:
-                self.queue = [q for q in self.queue if not (q["id"] == task_id and q["status"] != "running")]
+        """Delete a queue item.  Deleting the active task cancels its pipeline at once."""
+        target = next((q for q in self.queue if q["id"] == task_id), None)
+        if target is None:
+            return self.get_queue()
+        self._push_undo(f"删除任务 {target.get('title', '')}")
+        with self._lock:
+            self.queue = [q for q in self.queue if q["id"] != task_id]
+            active = task_id == self._active_task_id
+            gate = self._gate if active else None
+            if active and self.job.get("active_task_id") == task_id:
+                self.job["status"] = "paused" if self._queue_paused else "idle"
+                self.job["headline"] = (
+                    "已暂停 · 当前任务已删除"
+                    if self._queue_paused
+                    else "当前任务已删除，准备下一个任务..."
+                )
+        if gate is not None:
+            gate.cancel()
         return self.get_queue()
 
     def clear_finished_queue(self) -> List[Dict[str, Any]]:
-        if any(q["status"] not in ("pending", "running") for q in self.queue):
+        if any(q["status"] not in ("pending", "running", "paused") for q in self.queue):
             self._push_undo("清理已完成队列")
             with self._lock:
-                self.queue = [q for q in self.queue if q["status"] in ("pending", "running")]
+                self.queue = [q for q in self.queue if q["status"] in ("pending", "running", "paused")]
         return self.get_queue()
+
+    def pause_job(self) -> Dict[str, Any]:
+        """Pause the active queue item (FFmpeg children get SIGSTOP, cloud polls wait)."""
+        with self._lock:
+            if not self._queue_running:
+                return {"ok": False, "error": "当前没有正在运行的任务"}
+            if self._queue_paused:
+                return {"ok": True}
+            self._queue_paused = True
+            self._paused_headline = self.job.get("headline", "")
+            for q in self.queue:
+                if q.get("status") == "running":
+                    q["status"] = "paused"
+            if self.job.get("status") in ("running", "idle", "done"):
+                self.job["status"] = "paused"
+            self.job["headline"] = "⏸ 已暂停 · 点击「继续」恢复当前任务"
+            gate = self._gate
+        if gate is not None:
+            gate.pause()
+        self._log("⏸ 任务已暂停")
+        return {"ok": True}
+
+    def resume_job(self) -> Dict[str, Any]:
+        """Resume a paused queue item exactly where it stopped."""
+        with self._lock:
+            if not self._queue_running:
+                return {"ok": False, "error": "队列没有在运行；点击「运行队列」继续剩余任务"}
+            if not self._queue_paused:
+                return {"ok": True}
+            self._queue_paused = False
+            for q in self.queue:
+                if q.get("status") == "paused":
+                    q["status"] = "running"
+            if self.job.get("status") == "paused":
+                self.job["status"] = "running"
+                if self._paused_headline:
+                    self.job["headline"] = self._paused_headline
+            gate = self._gate
+        if gate is not None:
+            gate.resume()
+        self._log("▶️ 任务已继续")
+        return {"ok": True}
 
     def start_job(
         self,
@@ -417,6 +748,9 @@ class Course2NotionAPI:
             if self._queue_running:
                 return {"ok": True, "message": "已加入正在运行的批量队列"}
             self._queue_running = True
+            self._queue_paused = False
+            self._gate = RunGate()
+            set_gate(self._gate)
 
         t = threading.Thread(target=self._run_queue_worker, daemon=True)
         t.start()
@@ -425,17 +759,41 @@ class Course2NotionAPI:
     def _run_queue_worker(self) -> None:
         try:
             while True:
+                gate = self._gate
+                if gate is not None:
+                    try:
+                        gate.wait_if_paused()
+                    except TaskCancelled:
+                        break
                 with self._lock:
                     next_task = next((q for q in self.queue if q["status"] == "pending"), None)
                 if next_task is None:
                     break
                 self._execute_single_task(next_task)
+                # A deleted task cancels the current gate; give the next task a fresh one.
+                if self._gate is not None and self._gate.cancelled:
+                    fresh = RunGate()
+                    with self._lock:
+                        self._gate = fresh
+                        if self._queue_paused:
+                            fresh.pause()
+                    set_gate(fresh)
         finally:
             with self._lock:
                 self._queue_running = False
+                self._queue_paused = False
+                self._active_task_id = ""
+                self._gate = None
+                if self.job.get("status") in ("running", "paused"):
+                    self.job["status"] = "idle"
+                    self.job["headline"] = "队列已停止，等待下一步操作"
+            set_gate(None)
 
     def _execute_single_task(self, task: Dict[str, Any]) -> None:
         task_id = task["id"]
+        wait_if_paused()
+        with self._lock:
+            self._active_task_id = task_id
         self._update_queue_item(task_id, status="running", progress=5, error="")
         self._set_job(
             status="running",
@@ -459,12 +817,16 @@ class Course2NotionAPI:
 
             lesson_name = task["title"]
             safe_stem = sanitize_filename(lesson_name)
-            work_root = self.settings.work_dir / safe_stem
+            # Unique work dir per queued task/sequence: two lessons with the same
+            # video stem must never share partial cache or overwrite each other.
+            work_root = self.settings.work_dir / f"{int(task.get('sequence') or 0):02d}_{safe_stem}"
             tmp_dir = work_root / "tmp"
             cache_dir = work_root / "cache"
             status_path = work_root / "status.json"
             work_root.mkdir(parents=True, exist_ok=True)
             cache_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = self._allocate_output_dir(task)
+            self._update_queue_item(task_id, output_dir=str(out_dir))
 
             status = {} if force else load_json(status_path)
             status.setdefault("lesson_name", lesson_name)
@@ -473,6 +835,7 @@ class Course2NotionAPI:
             status.setdefault("started_at", now_iso())
             status.setdefault("stages", {})
             save_json(status_path, status)
+            wait_if_paused()
 
             # Stage 1A: Docs
             self._set_stage("doc", "running")
@@ -482,6 +845,7 @@ class Course2NotionAPI:
             doc_text = parse_materials_to_markdown(docs, docx_md_path)
             self._log(f"✅ 讲义解析完成：{len(doc_text):,} 字")
             self._set_stage("doc", "done")
+            wait_if_paused()
 
             # Stage 1B: FFmpeg Media
             ear_md_path = cache_dir / "01_ear_transcript.md"
@@ -519,6 +883,7 @@ class Course2NotionAPI:
 
             status["total_duration"] = total_duration
             save_json(status_path, status)
+            wait_if_paused()
 
             # Stage 2: Cloud Recognition
             self._set_stage("cloud", "running")
@@ -551,6 +916,7 @@ class Course2NotionAPI:
                         settings=self.settings,
                         force=force,
                     )
+                    wait_if_paused()
                     self._log(f"✅ 专职耳朵完成（{res.get('char_count', 0):,} 字）")
                     self._set_job(progress=72)
                     self._update_queue_item(task_id, progress=72)
@@ -565,6 +931,7 @@ class Course2NotionAPI:
                         settings=self.settings,
                         force=force,
                     )
+                    wait_if_paused()
                     self._log(f"✅ 专职眼睛完成（{res.get('char_count', 0):,} 字）")
                     self._set_job(progress=88)
                     self._update_queue_item(task_id, progress=88)
@@ -577,13 +944,17 @@ class Course2NotionAPI:
                         fe.result()
                     except Exception as exc:
                         ear_err = exc
-                        self._log(f"❌ 耳朵轨道失败: {exc}")
+                        if not isinstance(exc, TaskCancelled):
+                            self._log(f"❌ 耳朵轨道失败: {exc}")
                     try:
                         fv.result()
                     except Exception as exc:
                         eye_err = exc
-                        self._log(f"❌ 眼睛轨道失败: {exc}")
+                        if not isinstance(exc, TaskCancelled):
+                            self._log(f"❌ 眼睛轨道失败: {exc}")
 
+                if isinstance(ear_err, TaskCancelled) or isinstance(eye_err, TaskCancelled):
+                    raise TaskCancelled("任务已取消")
                 if ear_err or eye_err:
                     raise RuntimeError(
                         " | ".join(
@@ -594,6 +965,7 @@ class Course2NotionAPI:
                 self._set_stage("cloud", "done")
 
             # Stage 3: Export
+            wait_if_paused()
             self._set_stage("export", "running")
             self._set_job(progress=94, headline=f"[{lesson_name}] 阶段 4/4：打包交付包...")
             out_dir = build_delivery_package(
@@ -607,6 +979,7 @@ class Course2NotionAPI:
                 tmp_dir=tmp_dir,
                 keep_tmp=keep_tmp,
                 skill_id=task.get("skill_id") or self.settings.default_skill_id,
+                output_dir=out_dir,
             )
             # Optional: auto-synthesize final Notion note when user enabled it with a Skill
             chosen_skill = task.get("skill_id") or ""
@@ -628,6 +1001,7 @@ class Course2NotionAPI:
                         self._log("✅ 转化后的最终笔记文件已生成！")
                     except Exception as syn_exc:
                         self._log(f"⚠️ 自动直出笔记失败（原始转录文件已完整保存）：{syn_exc}")
+            wait_if_paused()
             self._set_stage("export", "done")
             deliverables = self._scan_deliverables(out_dir)
             self._update_queue_item(task_id, status="done", progress=100, output_dir=str(out_dir))
@@ -639,14 +1013,17 @@ class Course2NotionAPI:
                 deliverables=deliverables,
             )
             self._log(f"🎉 完成交付：{out_dir}")
-            subprocess.run(
-                [
-                    "osascript",
-                    "-e",
-                    f'display notification "《{lesson_name}》转录完成，可一键直出笔记或同步 Notion！" with title "Course2Notion"',
-                ],
-                check=False,
+            _send_notification(
+                "Course2Notion",
+                f"《{lesson_name}》转录完成，可一键直出笔记或同步 Notion！",
             )
+        except TaskCancelled:
+            self._log(f"⏹️ 已删除/取消任务 [{task['title']}]")
+            with self._lock:
+                if self._active_task_id == task_id:
+                    self._active_task_id = ""
+                if self.job.get("active_task_id") == task_id:
+                    self.job["active_task_id"] = ""
         except Exception as exc:
             self._log(f"❌ [{task['title']}] 失败：{exc}")
             self._update_queue_item(task_id, status="error", error=str(exc))
@@ -658,6 +1035,7 @@ class Course2NotionAPI:
                 **json.loads(json.dumps(self.job)),
                 "queue": json.loads(json.dumps(self.queue)),
                 "queue_running": self._queue_running,
+                "queue_paused": self._queue_paused,
             }
 
     # ------------------------------------------------------------------
@@ -1155,8 +1533,20 @@ HTML_UI = r"""<!DOCTYPE html>
   .kind-doc   { background: var(--green-soft); color: #047857; }
   .q-pending { background: #f1f5f9; color: #475569; }
   .q-running { background: var(--primary-soft); color: var(--primary); }
+  .q-paused  { background: #ede9fe; color: #6d28d9; }
   .q-done    { background: var(--green-soft); color: #047857; }
   .q-error   { background: var(--red-soft); color: #b91c1c; }
+  .btn-danger { background: #fff1f2; color: #be123c; border: 1px solid #fecdd3; }
+  .btn-danger:hover:not(:disabled) { background: #ffe4e6; border-color: #fda4af; }
+  .group-card { background: white; border: 1px solid var(--border); border-radius: 13px; overflow: hidden; }
+  .group-card.active { border-color: rgba(79, 70, 229, 0.45); box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.07); }
+  .group-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; background: rgba(79, 70, 229, 0.045); }
+  .group-index { font-size: 11.5px; font-weight: 800; color: var(--primary); background: var(--primary-soft); border-radius: 7px; padding: 3px 8px; white-space: nowrap; }
+  .group-title { font-size: 12.5px; font-weight: 700; color: var(--text); }
+  .group-name-input { font-size: 13px; font-weight: 700; color: var(--text); border: 1px solid transparent; background: transparent; border-radius: 7px; padding: 3px 7px; min-width: 180px; flex: 1; }
+  .group-name-input:hover, .group-name-input:focus { border-color: var(--border); background: white; outline: none; }
+  .group-file { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-top: 1px solid var(--border); }
+  .group-empty { padding: 10px 12px; border-top: 1px dashed var(--border); font-size: 11.5px; color: var(--muted); }
   .file-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .file-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 
@@ -1316,6 +1706,11 @@ HTML_UI = r"""<!DOCTYPE html>
         <span id="skillHintText">纯转录模式：仅输出原始文字稿与合并包，不调用笔记大模型，零额外 API 消耗。</span>
       </div>
 
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-top:12px;">
+        <div style="font-size:12px; color:var(--muted); line-height:1.5;"><b style="color:var(--text);">📚 课程分组</b> · 一组 = 一节课（讲义 + 视频）。可先加第一节课并加入队列，再点右侧「新建下一组」加第二节课；也会按你的添加顺序自动排队，输出到 <code>序号_课程名</code> 独立文件夹。</div>
+        <button class="btn btn-secondary btn-xs" id="btnNewGroup" onclick="newGroup()" disabled>➕ 新建下一组</button>
+      </div>
+
       <div class="staged-list" id="stagedList"></div>
 
       <div class="confirm-bar">
@@ -1336,6 +1731,7 @@ HTML_UI = r"""<!DOCTYPE html>
       <div style="display:flex; justify-content:space-between; align-items:center;">
         <div style="font-size:14px; font-weight:700;">📋 批量转录队列 (<span id="queueCount">0</span>)</div>
         <div style="display:flex; gap:8px;">
+          <button class="btn btn-secondary btn-xs hidden" id="btnPauseQueue" onclick="togglePauseJob()">⏸ 暂停</button>
           <button class="btn btn-secondary btn-xs" onclick="clearFinishedQueue()">清理已完成</button>
           <button class="btn btn-primary btn-xs" id="btnRunQueue" onclick="startJob()">▶ 运行队列</button>
         </div>
@@ -1730,32 +2126,78 @@ HTML_UI = r"""<!DOCTYPE html>
     document.querySelectorAll('.secret-input').forEach(el => { el.type = show ? 'text' : 'password'; });
   }
 
-  function renderStaged(files) {
+  function renderStaged(groups) {
+    groups = groups || [];
     const list = document.getElementById('stagedList');
     const btnClear = document.getElementById('btnClear');
     const btnStart = document.getElementById('btnStart');
     const btnEnq = document.getElementById('btnEnqueue');
     const summary = document.getElementById('readySummary');
+    const btnNewGroup = document.getElementById('btnNewGroup');
 
     list.innerHTML = '';
-    if (!files || !files.length) {
+    const allFiles = groups.reduce((acc, g) => acc.concat(g.files || []), []);
+    if (!groups.length || !allFiles.length) {
       btnClear.classList.add('hidden');
       btnEnq.disabled = true;
       btnStart.disabled = (document.getElementById('queueList').children.length === 0);
-      summary.textContent = '等待添加素材...';
+      if (btnNewGroup) btnNewGroup.disabled = !groups.length;
+      if (groups.length) {
+        // A freshly created "next lesson" group can be empty while waiting for drops.
+        groups.forEach(g => list.appendChild(buildGroupCard(g)));
+        summary.textContent = '📚 下一组待添加：拖入本节课的讲义 + 视频（可继续拖入多节，自动排队）';
+      } else {
+        summary.textContent = '等待添加素材...';
+      }
       return;
     }
     btnClear.classList.remove('hidden');
     btnEnq.disabled = false;
     btnStart.disabled = false;
+    if (btnNewGroup) btnNewGroup.disabled = false;
 
     let v = 0, a = 0, d = 0;
+    groups.forEach(g => list.appendChild(buildGroupCard(g, { v, a, d })));
+    allFiles.forEach(f => { if (f.kind === 'video') v++; else if (f.kind === 'audio') a++; else d++; });
+    const parts = [];
+    if (v) parts.push(`${v} 个视频`);
+    if (a) parts.push(`${a} 个音频`);
+    if (d) parts.push(`${d} 份讲义`);
+    summary.textContent = `✅ 已分 ${groups.length} 组：${parts.join(' + ')}`;
+  }
+
+  function buildGroupCard(g, counts) {
+    const files = g.files || [];
+    const card = document.createElement('div');
+    card.className = 'group-card' + (g.active ? ' active' : '');
+    const head = document.createElement('div');
+    head.className = 'group-head';
+    const nameHtml = files.length
+      ? `<input class="group-name-input" value="${esc(g.title)}" title="课程名（默认取视频文件名，决定输出文件夹名与笔记标题）" onchange="renameGroup('${g.id}', this.value)" />`
+      : `<span class="group-title">下一节课</span>`;
+    head.innerHTML = `
+      <div class="file-left" style="gap:7px; flex:1;">
+        <span class="group-index">第 ${g.index} 组</span>
+        ${nameHtml}
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        ${g.active ? '<span class="kind-tag q-running">当前组</span>' : ''}
+        <span class="file-meta">${g.has_media ? '🎬 已含音视频' : '等待音视频'}</span>
+      </div>
+    `;
+    card.appendChild(head);
+    if (!files.length) {
+      const empty = document.createElement('div');
+      empty.className = 'group-empty';
+      empty.textContent = '拖入下一节课的讲义和视频；加入队列后会自动排在上一节后面 → 独立输出文件夹。';
+      card.appendChild(empty);
+      return card;
+    }
     files.forEach(f => {
-      if (f.kind === 'video') v++; else if (f.kind === 'audio') a++; else d++;
       const tag = f.kind === 'video' ? '🎬 视频' : (f.kind === 'audio' ? '🎧 音频' : '📄 讲义');
       const cls = f.kind === 'video' ? 'kind-video' : (f.kind === 'audio' ? 'kind-audio' : 'kind-doc');
       const row = document.createElement('div');
-      row.className = 'file-row';
+      row.className = 'group-file';
       row.innerHTML = `
         <div class="file-left">
           <span class="kind-tag ${cls}">${tag}</span>
@@ -1766,13 +2208,9 @@ HTML_UI = r"""<!DOCTYPE html>
           <button class="btn btn-ghost btn-xs" onclick="removeFile('${escJs(f.path)}')">✕</button>
         </div>
       `;
-      list.appendChild(row);
+      card.appendChild(row);
     });
-    const parts = [];
-    if (v) parts.push(`${v} 个视频`);
-    if (a) parts.push(`${a} 个音频`);
-    if (d) parts.push(`${d} 份讲义`);
-    summary.textContent = `✅ 已选：${parts.join(' + ')}`;
+    return card;
   }
 
   function renderQueue(queue) {
@@ -1785,20 +2223,23 @@ HTML_UI = r"""<!DOCTYPE html>
     }
     card.classList.remove('hidden');
     list.innerHTML = '';
-    const map = { pending: ['⏳ 排队中', 'q-pending'], running: ['🔄 处理中', 'q-running'], done: ['✅ 已完成', 'q-done'], error: ['❌ 失败', 'q-error'] };
+    const map = { pending: ['⏳ 排队中', 'q-pending'], running: ['🔄 处理中', 'q-running'], paused: ['⏸ 已暂停', 'q-paused'], done: ['✅ 已完成', 'q-done'], error: ['❌ 失败', 'q-error'] };
     queue.forEach(q => {
       const [label, cls] = map[q.status] || ['未知', 'q-pending'];
       const row = document.createElement('div');
       row.className = 'queue-row';
       row.innerHTML = `
         <div class="file-left">
-          <span class="kind-tag ${cls}">${label}${q.status === 'running' ? ' ' + q.progress + '%' : ''}</span>
+          <span class="kind-tag ${cls}">${label}${(q.status === 'running' || q.status === 'paused') ? ' ' + q.progress + '%' : ''}</span>
+          ${q.sequence ? `<span class="kind-tag q-pending" title="队列顺序号，同时用于输出文件夹前缀">#${String(q.sequence).padStart(2, '0')}</span>` : ''}
           <span class="file-name">${esc(q.title)}</span>
           <span class="file-meta">${q.doc_paths.length ? '+ ' + q.doc_paths.length + ' 份讲义' : ''}</span>
         </div>
         <div style="display:flex; gap:6px;">
           ${q.output_dir ? `<button class="btn btn-secondary btn-xs" onclick="window.pywebview.api.open_in_finder('${escJs(q.output_dir)}')">📂 打开</button>` : ''}
-          ${q.status !== 'running' ? `<button class="btn btn-ghost btn-xs" onclick="removeQueueItem('${q.id}')">✕</button>` : ''}
+          ${q.status === 'running' ? `<button class="btn btn-secondary btn-xs" onclick="togglePauseJob()">⏸ 暂停</button>` : ''}
+          ${q.status === 'paused' ? `<button class="btn btn-primary btn-xs" onclick="togglePauseJob()">▶ 继续</button>` : ''}
+          <button class="btn btn-danger btn-xs" title="删除该任务（正在运行的任务会立即停止）" onclick="removeQueueItem('${q.id}')">🗑 删除</button>
         </div>
       `;
       list.appendChild(row);
@@ -1807,16 +2248,18 @@ HTML_UI = r"""<!DOCTYPE html>
 
   async function pickFiles() {
     const res = await window.pywebview.api.pick_files();
-    renderStaged(res.files);
+    renderStaged(res.groups || []);
     if (res.added) showToast(`已添加 ${res.added} 个文件`);
   }
   async function removeFile(p) { renderStaged(await window.pywebview.api.remove_file(p)); showToast('已移除文件（按 ⌘Z 可撤销）'); }
   async function clearFiles() { renderStaged(await window.pywebview.api.clear_files()); showToast('已清空待选列表（按 ⌘Z 可撤销）'); }
+  async function newGroup() { renderStaged(await window.pywebview.api.new_group()); showToast('➕ 已新建下一组，拖入下一节课的讲义和视频即可'); }
+  async function renameGroup(gid, title) { renderStaged(await window.pywebview.api.rename_group(gid, title)); }
 
   async function undoAction() {
     const res = await window.pywebview.api.undo_action();
     if (!res.ok) return showToast(res.error);
-    renderStaged(res.files);
+    renderStaged(res.groups || []);
     renderQueue(res.queue);
     showToast(`↩️ 已撤销：${res.label}`);
   }
@@ -1824,7 +2267,7 @@ HTML_UI = r"""<!DOCTYPE html>
   async function redoAction() {
     const res = await window.pywebview.api.redo_action();
     if (!res.ok) return showToast(res.error);
-    renderStaged(res.files);
+    renderStaged(res.groups || []);
     renderQueue(res.queue);
     showToast(`↪️ 已重做：${res.label}`);
   }
@@ -1869,13 +2312,24 @@ HTML_UI = r"""<!DOCTYPE html>
       autoSyn
     );
     if (!res.ok) return showToast('❌ ' + res.error);
-    renderStaged([]);
+    renderStaged(res.groups || []);
     renderQueue(res.queue);
     document.getElementById('btnStart').disabled = false;
     showToast(`➕ 已加入 ${res.added} 个课程到批量队列`);
   }
-  async function removeQueueItem(id) { renderQueue(await window.pywebview.api.remove_queue_item(id)); }
+  async function removeQueueItem(id) {
+    if (!confirm('确定删除这个任务吗？\n正在运行/暂停中的任务会立即停止；已输出的文件不会被删除。')) return;
+    renderQueue(await window.pywebview.api.remove_queue_item(id));
+    if (!pollTimer) { pollTimer = setInterval(pollJob, 700); pollJob(); }
+  }
   async function clearFinishedQueue() { renderQueue(await window.pywebview.api.clear_finished_queue()); }
+  async function togglePauseJob() {
+    const job = await window.pywebview.api.get_job_status();
+    const res = job.queue_paused ? await window.pywebview.api.resume_job() : await window.pywebview.api.pause_job();
+    if (!res.ok) return showToast('❌ ' + res.error);
+    if (!pollTimer) pollTimer = setInterval(pollJob, 700);
+    pollJob();
+  }
 
   async function startJob() {
     const skillVal = document.getElementById('workSkillSelect').value || '';
@@ -1888,7 +2342,7 @@ HTML_UI = r"""<!DOCTYPE html>
       autoSyn
     );
     if (!res.ok) return showToast('❌ ' + res.error);
-    renderStaged(await window.pywebview.api.get_staged_files());
+    renderStaged(await window.pywebview.api.get_staged_groups());
     document.getElementById('progressCard').classList.remove('hidden');
     document.getElementById('errorBanner').classList.add('hidden');
     if (!pollTimer) pollTimer = setInterval(pollJob, 700);
@@ -1898,6 +2352,15 @@ HTML_UI = r"""<!DOCTYPE html>
   async function pollJob() {
     const job = await window.pywebview.api.get_job_status();
     renderQueue(job.queue || []);
+    const pauseBtn = document.getElementById('btnPauseQueue');
+    if (pauseBtn) {
+      if (job.queue_running) {
+        pauseBtn.classList.remove('hidden');
+        pauseBtn.textContent = job.queue_paused ? '▶ 继续' : '⏸ 暂停';
+      } else {
+        pauseBtn.classList.add('hidden');
+      }
+    }
     document.getElementById('progHeadline').textContent = job.headline;
     document.getElementById('progPct').textContent = `${job.progress}%`;
     document.getElementById('progFill').style.width = `${job.progress}%`;
@@ -1919,7 +2382,7 @@ HTML_UI = r"""<!DOCTYPE html>
       eb.textContent = '❌ ' + job.error;
       eb.classList.remove('hidden');
     }
-    if (!job.queue_running && job.status !== 'running') {
+    if (!job.queue_running) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
@@ -2268,7 +2731,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
   window.addEventListener('pywebviewready', async () => {
     await refreshSkills();
-    renderStaged(await window.pywebview.api.get_staged_files());
+    renderStaged(await window.pywebview.api.get_staged_groups());
     renderQueue(await window.pywebview.api.get_queue());
     const s = await window.pywebview.api.get_settings();
     if (s.diarization_mode) {
@@ -2279,8 +2742,8 @@ HTML_UI = r"""<!DOCTYPE html>
     }
   });
 
-  window.__onNativeFilesDropped = function(files, added) {
-    renderStaged(files);
+  window.__onNativeFilesDropped = function(groups, added) {
+    renderStaged(groups);
     if (added > 0) showToast(`📥 已拖入 ${added} 个文件`);
   };
 </script>
@@ -2290,6 +2753,14 @@ HTML_UI = r"""<!DOCTYPE html>
 
 
 def _bind_native_drop(window: webview.Window, api: Course2NotionAPI) -> None:
+    # Re-apply on the Cocoa main thread after WebKit finishes starting.
+    try:
+        from PyObjCTools import AppHelper
+
+        AppHelper.callAfter(_apply_macos_dock_icon)
+    except Exception:
+        pass
+
     def on_drag(e):
         pass
 
@@ -2298,7 +2769,7 @@ def _bind_native_drop(window: webview.Window, api: Course2NotionAPI) -> None:
         paths = [f.get("pywebviewFullPath") for f in files if f.get("pywebviewFullPath")]
         if paths:
             res = api.add_paths(paths)
-            payload = json.dumps(res["files"], ensure_ascii=False)
+            payload = json.dumps(res["groups"], ensure_ascii=False)
             window.evaluate_js(f"window.__onNativeFilesDropped({payload}, {int(res['added'])});")
 
     window.dom.document.events.dragenter += DOMEventHandler(on_drag, True, True)
@@ -2318,7 +2789,10 @@ def launch_gui(initial_paths: Optional[List[str]] = None) -> None:
         background_color="#f4f6fb",
     )
     api.window = window
-    webview.start(_bind_native_drop, (window, api))
+    # Explicit Dock icon: when the app is started through the Python interpreter
+    # (e.g. `python gui_app.py`), macOS otherwise shows Python's rocket icon.
+    icon_path = _resolve_app_icon_path()
+    webview.start(_bind_native_drop, (window, api), icon=str(icon_path) if icon_path else None)
 
 
 if __name__ == "__main__":
