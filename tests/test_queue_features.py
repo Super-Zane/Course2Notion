@@ -379,7 +379,7 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertIn(parts[0].name, prompt)
         self.assertNotIn("00_teacher_docx.md", prompt)
         self.assertNotIn("parts/part1.md", prompt)
-        self.assertIn("超长分段", (out / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
+        self.assertIn(outnames.SPLIT_DIR, (out / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
 
     def test_migrate_legacy_output_and_history_scan(self):
         api = gui_app.Course2NotionAPI()
@@ -410,7 +410,37 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertFalse((legacy / "parts").exists())
         st = outnames.load_output_status(legacy)
         self.assertEqual(st["stats"]["split_parts"], [outnames.split_part_relpath(1, 2), outnames.split_part_relpath(2, 2)])
-        self.assertEqual(st["output_layout"], "chinese-v1")
+        self.assertEqual(st["output_layout"], "chinese-v2")
+
+    def test_migrate_previous_chinese_names_to_clearer_names(self):
+        api = gui_app.Course2NotionAPI()
+        root = Path(self.tmp.name) / "output"
+        d = root / "20261224_10_上一版中文名"
+        (d / outnames.PREVIOUS_SPLIT_DIR).mkdir(parents=True)
+        for name in (outnames.TEACHER_HANDOUT, outnames.EAR_TRANSCRIPT, outnames.EYE_VISUAL):
+            (d / name).write_text("材料", encoding="utf-8")
+        (d / outnames.PREVIOUS_MERGED_PACK).write_text("全部合并内容", encoding="utf-8")
+        (d / outnames.AI_PROMPT).write_text("看 `04_三份材料合并版.md` 和 `06_超长分段_分批发给AI/第1部分_共2部分.md`", encoding="utf-8")
+        (d / outnames.PREVIOUS_SPLIT_DIR / "第1部分_共2部分.md").write_text("拆分1", encoding="utf-8")
+        (d / outnames.PREVIOUS_SPLIT_DIR / "第2部分_共2部分.md").write_text("拆分2", encoding="utf-8")
+        st_path = outnames.status_path(d); st_path.parent.mkdir(parents=True)
+        st_path.write_text(json.dumps({"lesson_name":"上一版中文名","stats":{"duration_human":"10m","split_parts":["06_超长分段_分批发给AI/第1部分_共2部分.md"]}}, ensure_ascii=False), encoding="utf-8")
+
+        hist = api.list_history()
+        self.assertEqual(len(hist), 1)
+        rels = [x["rel"] for x in hist[0]["deliverables"]]
+        self.assertIn(outnames.MERGED_PACK, rels)
+        self.assertIn(outnames.split_part_relpath(1, 2), rels)
+        self.assertFalse((d / outnames.PREVIOUS_MERGED_PACK).exists())
+        self.assertFalse((d / outnames.PREVIOUS_SPLIT_DIR).exists())
+        prompt = (d / outnames.AI_PROMPT).read_text(encoding="utf-8")
+        self.assertIn(outnames.MERGED_PACK, prompt)
+        self.assertIn(outnames.SPLIT_DIR, prompt)
+        self.assertNotIn(outnames.PREVIOUS_MERGED_PACK, prompt)
+        self.assertIn("<!-- course2notion-guide:v2 -->", (d / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
+        st = outnames.load_output_status(d)
+        self.assertEqual(st["stats"]["split_parts"], [outnames.split_part_relpath(1, 2), outnames.split_part_relpath(2, 2)])
+        self.assertEqual(st["output_layout"], "chinese-v2")
 
     def test_localize_prompt_text_for_legacy_skill(self):
         text = "先看 `00_teacher_docx.md`、`01_ear_transcript.md`、`02_eye_visual.md`、`04_merged_pack.md`、`03_chatgpt_prompt.md`，分段是 `parts/part1.md`。"
@@ -418,9 +448,9 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertIn("01_老师原版讲义.md", out)
         self.assertIn("02_课堂录音逐字稿.md", out)
         self.assertIn("03_课堂画面板书.md", out)
-        self.assertIn("04_三份材料合并版.md", out)
+        self.assertIn("04_全部合并版.md", out)
         self.assertIn("05_AI整理提示词.md", out)
-        self.assertIn("06_超长分段_分批发给AI/第1部分_共3部分.md", out)
+        self.assertIn("06_拆分版_分批发给AI/第1部分_共3部分.md", out)
         self.assertNotIn("00_teacher_docx.md", out)
 
 

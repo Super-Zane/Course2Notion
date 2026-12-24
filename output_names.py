@@ -18,12 +18,16 @@ USAGE_GUIDE = "00_先看这里_文件说明.md"
 TEACHER_HANDOUT = "01_老师原版讲义.md"
 EAR_TRANSCRIPT = "02_课堂录音逐字稿.md"
 EYE_VISUAL = "03_课堂画面板书.md"
-MERGED_PACK = "04_三份材料合并版.md"
+MERGED_PACK = "04_全部合并版.md"
 AI_PROMPT = "05_AI整理提示词.md"
-SPLIT_DIR = "06_超长分段_分批发给AI"
+SPLIT_DIR = "06_拆分版_分批发给AI"
 AI_NOTE_PREFIX = "07_AI生成的最终笔记_"
 INTERNAL_DIR = ".course2notion"
 TASK_INFO = "任务信息.json"
+
+# ---- Intermediate Chinese names (v4.6.0/v4.6.1) --------------------------
+PREVIOUS_MERGED_PACK = "04_三份材料合并版.md"
+PREVIOUS_SPLIT_DIR = "06_超长分段_分批发给AI"
 
 # ---- Legacy names (files produced by v4.5.1 and earlier) -----------------
 LEGACY_TEACHER_HANDOUT = "00_teacher_docx.md"
@@ -68,8 +72,11 @@ def prompt_path(out_dir: Path) -> Path:
 
 
 def merged_path(out_dir: Path) -> Path:
-    new = out_dir / MERGED_PACK
-    return new if new.exists() else out_dir / LEGACY_MERGED_PACK
+    for name in (MERGED_PACK, PREVIOUS_MERGED_PACK, LEGACY_MERGED_PACK):
+        p = out_dir / name
+        if p.exists():
+            return p
+    return out_dir / MERGED_PACK
 
 
 def localize_prompt_text(text: str, total_parts: int = 0) -> str:
@@ -94,6 +101,8 @@ def localize_prompt_text(text: str, total_parts: int = 0) -> str:
         LEGACY_MERGED_PACK: MERGED_PACK,
         LEGACY_AI_PROMPT: AI_PROMPT,
         LEGACY_AI_NOTE_PREFIX: AI_NOTE_PREFIX,
+        PREVIOUS_MERGED_PACK: MERGED_PACK,
+        PREVIOUS_SPLIT_DIR: SPLIT_DIR,
     }
     for old, new in replacements.items():
         text = text.replace(old, new)
@@ -126,15 +135,31 @@ def legacy_to_new_relpaths(out_dir: Path) -> List[tuple[str, str]]:
     return pairs
 
 
+def _part_number(path: Path) -> int:
+    m = re.search(r"第(\d+)部分", path.name)
+    return int(m.group(1)) if m else 0
+
+
 def migrate_legacy_output_dir(out_dir: Path) -> int:
-    """Rename an old output folder to the new Chinese layout in place.
+    """Upgrade any older layout (English/Chinese v1) to the current Chinese names.
 
     Idempotent, and never overwrites a file with a different name collision.
     Returns the number of paths changed.
     """
     changed = 0
+
+    # v4.6.0/v4.6.1 -> current clearer names
+    prev_merged = out_dir / PREVIOUS_MERGED_PACK
+    if prev_merged.exists() and not (out_dir / MERGED_PACK).exists():
+        prev_merged.rename(out_dir / MERGED_PACK)
+        changed += 1
+    prev_split = out_dir / PREVIOUS_SPLIT_DIR
+    if prev_split.exists() and prev_split.is_dir() and not (out_dir / SPLIT_DIR).exists():
+        prev_split.rename(out_dir / SPLIT_DIR)
+        changed += 1
+
+    # v4.5.1 and earlier -> Chinese names
     pairs = legacy_to_new_relpaths(out_dir)
-    legacy_part_files = sorted((out_dir / LEGACY_SPLIT_DIR).glob("part*.md"))
     for old_rel, new_rel in pairs:
         src = out_dir / old_rel
         dst = out_dir / new_rel
@@ -155,26 +180,33 @@ def migrate_legacy_output_dir(out_dir: Path) -> int:
         old_status.rename(new_status)
         changed += 1
 
-    # Keep stats.split_parts in sync with the renamed split folder.
+    # Update prompt/guide text that references the previous Chinese names.
+    for md in list(out_dir.glob("*.md")):
+        try:
+            text = md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        new_text = text.replace(PREVIOUS_MERGED_PACK, MERGED_PACK).replace(PREVIOUS_SPLIT_DIR, SPLIT_DIR)
+        if new_text != text:
+            md.write_text(new_text, encoding="utf-8")
+            changed += 1
+
+    # Keep stats.split_parts in sync with the actual split folder.
     if new_status.exists():
         try:
             data = json.loads(new_status.read_text(encoding="utf-8"))
             stats = data.get("stats")
             if isinstance(stats, dict):
-                part_count = len(legacy_part_files)
-                if part_count:
-                    stats["split_parts"] = [
-                        split_part_relpath(i, part_count)
-                        for i in range(1, part_count + 1)
-                    ]
+                part_dir = out_dir / SPLIT_DIR
+                part_files = sorted(part_dir.glob("*.md"), key=_part_number) if part_dir.exists() else []
+                if part_files:
+                    stats["split_parts"] = [f"{SPLIT_DIR}/{p.name}" for p in part_files]
                 elif stats.get("split_parts"):
-                    # Already migrated or no actual part files remain.
-                    existing = [
-                        sp.replace(LEGACY_SPLIT_DIR + "/", SPLIT_DIR + "/")
+                    stats["split_parts"] = [
+                        re.sub(r"^(?:parts|" + re.escape(PREVIOUS_SPLIT_DIR) + r")/", SPLIT_DIR + "/", sp)
                         for sp in stats.get("split_parts", [])
                     ]
-                    stats["split_parts"] = existing
-            data["output_layout"] = "chinese-v1"
+            data["output_layout"] = "chinese-v2"
             new_status.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass

@@ -171,7 +171,7 @@ def synthesize_note_single(
     prompt_file = outnames.prompt_path(out_dir)
     merged_file = outnames.merged_path(out_dir)
     if not merged_file.exists():
-        raise FileNotFoundError(f"未找到三份材料合并版: {merged_file}")
+        raise FileNotFoundError(f"未找到全部合并版: {merged_file}")
 
     prompt_text = ""
     if skill_id:

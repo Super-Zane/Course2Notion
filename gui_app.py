@@ -1439,6 +1439,7 @@ class Course2NotionAPI:
             outnames.AI_PROMPT: 2,
             outnames.LEGACY_AI_PROMPT: 2,
             outnames.MERGED_PACK: 3,
+            outnames.PREVIOUS_MERGED_PACK: 3,
             outnames.LEGACY_MERGED_PACK: 3,
             outnames.TEACHER_HANDOUT: 5,
             outnames.LEGACY_TEACHER_HANDOUT: 5,
@@ -1451,8 +1452,9 @@ class Course2NotionAPI:
             outnames.USAGE_GUIDE: "先看这里：文件用途与使用顺序",
             outnames.AI_PROMPT: "发给 AI 的整理提示词",
             outnames.LEGACY_AI_PROMPT: "发给 AI 的整理提示词（旧版文件名）",
-            outnames.MERGED_PACK: "三份材料合并版（可直接发给 AI）",
-            outnames.LEGACY_MERGED_PACK: "三份材料合并版（旧版文件名）",
+            outnames.MERGED_PACK: "全部合并版（01+02+03 的完整合集，直接发给 AI）",
+            outnames.PREVIOUS_MERGED_PACK: "全部合并版（旧文件名）",
+            outnames.LEGACY_MERGED_PACK: "全部合并版（旧版文件名）",
             outnames.TEACHER_HANDOUT: "老师原版讲义（拼写与教材原句基准）",
             outnames.LEGACY_TEACHER_HANDOUT: "老师原版讲义（旧版文件名）",
             outnames.EAR_TRANSCRIPT: "课堂录音逐字稿（老师讲解与提问）",
@@ -1470,9 +1472,9 @@ class Course2NotionAPI:
             if rel.startswith(outnames.AI_NOTE_PREFIX) or rel.startswith(outnames.LEGACY_AI_NOTE_PREFIX):
                 prio = 1
                 desc = "✨ AI 已整理好的最终笔记（可直接打开或同步 Notion）"
-            elif rel.startswith(outnames.SPLIT_DIR + "/") or rel.startswith(outnames.LEGACY_SPLIT_DIR + "/"):
+            elif rel.startswith(outnames.SPLIT_DIR + "/") or rel.startswith(outnames.PREVIOUS_SPLIT_DIR + "/") or rel.startswith(outnames.LEGACY_SPLIT_DIR + "/"):
                 prio = 4
-                desc = "超长自动分段（按文件名顺序发给 AI）"
+                desc = "拆分版（内容同 04_全部合并版，按文件名顺序发给 AI）"
             else:
                 prio = order_priority.get(rel, 9)
                 desc = label_map.get(rel, p.name)

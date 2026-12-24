@@ -81,7 +81,7 @@ def _write_usage_guide(
         else f"| （本次为纯转录模式，没有 `{AI_PROMPT}`） | 没有附带 AI 整理提示词，零额外大模型消耗 | 直接把 04 或 01+02+03 发给你自己的 AI 即可 |"
     )
     parts_row = (
-        f"| `{SPLIT_DIR}/` | 材料总字数超过上限时，自动切成 {part_count} 个分段 | 按 `第1部分` → `第2部分` → … 的顺序分批发给 AI |"
+        f"| `{SPLIT_DIR}/` | **拆分版**：把 `{MERGED_PACK}` 按长度切成的 {part_count} 份（内容还是同一份合集） | 04 一次发不完时，按 `第1部分` → `第2部分` → … 的顺序发 |"
         if part_count
         else ""
     )
@@ -91,7 +91,8 @@ def _write_usage_guide(
         if part_count
         else f"如果文件夹里没有 `{SPLIT_DIR}/`，说明 `{MERGED_PACK}` 可以直接整篇发给 AI。"
     )
-    content = f"""# 先看这里：这些文件分别是什么？
+    content = f"""<!-- course2notion-guide:v2 -->
+# 先看这里：这些文件分别是什么？
 
 > 这是 Course2Notion 自动生成的**课程材料包**，不是最终笔记。  
 > 它把一节课拆成“老师讲义、录音逐字稿、画面板书”三份原始材料，方便你交给 AI 生成 Notion 笔记。文件已经改成中文名，并按编号排列。
@@ -107,9 +108,12 @@ def _write_usage_guide(
 | `{TEACHER_HANDOUT}` | 老师发的 Word / PDF / PPT 讲义；德语拼写、语法表和教材原句的最权威基准 | 用它校对单词拼写、词尾和固定搭配 |
 | `{EAR_TRANSCRIPT}` | 把课堂里老师和你说的中文、德语、英语混合录音按时间写下来，并尽量标出【老师】/【我】等说话人 | 看老师怎么解释、怎么纠错、哪里是考点 |
 | `{EYE_VISUAL}` | 只看视频画面：PPT、电子教材、语法表、手写板书、红笔/荧光笔标注 | 补全讲义里没有的板书、表格和画面重点 |
-| `{MERGED_PACK}` | 把前面 01 + 02 + 03 三份材料串在一起的完整合集 | 直接交给长文本 AI，一次读完所有材料 |
+| `{MERGED_PACK}` | **全部合并版**：把 01 + 02 + 03 原样拼在一起（内容和三份独立文件完全相同） | 只想一次性发给 AI 时用这一份；不用重复读 |
 {prompt_row}
 {parts_row}
+
+> **为什么 04 / 06 看起来和其他文件一样？**  
+> `{MERGED_PACK}` 只是 01+02+03 的合集，`{SPLIT_DIR}/` 只是把 04 按长度切开的同内容拆分版。它们是为了一次性发给 AI 准备的“重复版本”，**不是新内容，不需要每份都看**。
 
 > 如果你在软件里点了「直接出笔记」，这里还会多出 `{AI_NOTE_PREFIX}模型名.md`：这是已经整理好的最终笔记，可以直接打开或同步到 Notion。
 
@@ -139,7 +143,11 @@ def ensure_usage_guide(out_dir: Path) -> Path:
     """Create 00_先看这里_文件说明.md for an existing/migrated output folder."""
     guide = out_dir / USAGE_GUIDE
     if guide.exists():
-        return guide
+        try:
+            if "<!-- course2notion-guide:v2 -->" in guide.read_text(encoding="utf-8"):
+                return guide
+        except OSError:
+            pass
     if not any(
         (out_dir / name).exists()
         for name in (TEACHER_HANDOUT, EAR_TRANSCRIPT, EYE_VISUAL, MERGED_PACK)
@@ -214,7 +222,9 @@ def build_delivery_package(
 
     # 4. Build the merged materials file
     merged_text = (
-        f"# 课堂材料合集（老师讲义 + 录音逐字稿 + 画面板书）：{lesson_name}\n\n"
+        f"# 全部合并版：{lesson_name}\n\n"
+        f"> 本文件只是 `{TEACHER_HANDOUT}` + `{EAR_TRANSCRIPT}` + `{EYE_VISUAL}` 的完整合并版，"
+        "内容与三份独立文件相同，仅用于一次性发给 AI；不需要重复阅读。\n\n"
         f"- 课程时长：{format_duration_human(total_duration)}\n"
         f"- 老师原版讲义：{len(docx_text):,} 字\n"
         f"- 课堂录音逐字稿：{len(ear_text):,} 字\n"
@@ -235,7 +245,7 @@ def build_delivery_package(
     out_merged = out_dir / MERGED_PACK
     out_merged.write_text(merged_text, encoding="utf-8")
 
-    # 5. Split into 06_超长分段_分批发给AI/ if chars exceed MAX_MERGED_CHARS
+    # 5. Split into 06_拆分版_分批发给AI/ if chars exceed MAX_MERGED_CHARS
     parts_dir = out_dir / SPLIT_DIR
     part_files: List[Path] = []
     if len(merged_text) > settings.max_merged_chars:
