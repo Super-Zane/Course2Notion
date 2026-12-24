@@ -111,7 +111,8 @@ def localize_prompt_text(text: str, total_parts: int = 0) -> str:
         idx = int(match.group(1))
         return split_part_relpath(idx, total_parts or None)
 
-    return re.sub(r"parts/part(\d+)\.md", _part_repl, text)
+    text = re.sub(r"parts/part(\d+)\.md", _part_repl, text)
+    return text.replace("parts/", f"{SPLIT_DIR}/")
 
 
 def legacy_to_new_relpaths(out_dir: Path) -> List[tuple[str, str]]:

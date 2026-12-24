@@ -1,8 +1,15 @@
-# Course2Notion (v4.6.3)
+# Course2Notion (v4.7.0)
 
 > **主打云端轻量化、极强自定义**的课程视频 / 音频 + 随堂讲义（DOCX / PDF / PPTX）自动化转录与 Notion 笔记 macOS 原生桌面应用。
 
 ---
+
+## v4.7.0 新增：设置里检查 GitHub 更新
+
+- **设置页顶部新增「🔄 检查更新」**：进入设置时会自动向 GitHub API 检查一次最新正式版；也可以手动点「检查更新」重查。
+- 显示当前版本、最新版本、安装包大小和更新说明；有新版本时显示「⬇️ 下载最新版安装包」。
+- 点击下载后自动保存到 `~/Downloads` 并打开 DMG，拖进「应用程序」覆盖即可更新。
+- 网络异常、GitHub 限流、无 Release、下载失败都会显示中文错误信息，不会卡住软件。仅接受 `github.com/Super-Zane/Course2Notion/releases/download/...` 的 DMG 地址并校验文件大小。
 
 ## v4.6.3 小更新
 

@@ -32,6 +32,7 @@ from doc_parser import parse_materials_to_markdown
 from ear_transcriber import transcribe_ear
 from exporter import build_delivery_package, ensure_usage_guide
 import output_names as outnames
+import update_checker as updater
 from eye_analyzer import analyze_eye
 from media_processor import load_cached_manifest, process_audio_only, process_media
 from note_synthesizer import list_available_llm_targets, synthesize_notes_multi
@@ -261,6 +262,7 @@ class Course2NotionAPI:
         self._gate: Optional[RunGate] = None
         self._active_task_id = ""
         self._next_sequence = 0
+        self._last_update_info: Optional[Dict[str, Any]] = None
         self.job: Dict[str, Any] = {
             "status": "idle",  # idle | running | paused | done | error
             "progress": 0,
@@ -1238,6 +1240,28 @@ class Course2NotionAPI:
                 self._update_queue_item(task_id, output_dir="")
             self._set_job(status="error", headline=f"任务失败：{task['title']}", error=err_text)
 
+    # ------------------------------------------------------------------
+    # GitHub update check / download
+    # ------------------------------------------------------------------
+    def get_app_version(self) -> str:
+        return updater.current_version()
+
+    def check_for_update(self) -> Dict[str, Any]:
+        result = updater.check_for_update()
+        if result.get("ok"):
+            self._last_update_info = result
+        return result
+
+    def download_update(self) -> Dict[str, Any]:
+        info = self._last_update_info
+        if not info or not info.get("ok"):
+            info = self.check_for_update()
+        if not info.get("ok"):
+            return info
+        if not info.get("has_update"):
+            return {"ok": False, "error": "当前已经是最新版，不需要下载"}
+        return updater.download_update_asset(info)
+
     def get_notification_status(self) -> Dict[str, Any]:
         _refresh_notification_settings()
         status = _NOTIFY_STATE.get("status")
@@ -2115,6 +2139,21 @@ HTML_UI = r"""<!DOCTYPE html>
 
   <!-- SETTINGS TAB -->
   <div id="viewSettings" class="hidden">
+    <div class="card" id="updateCard" style="margin-bottom:14px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+        <div>
+          <div style="font-size:15px; font-weight:700;">🔄 检查更新</div>
+          <div id="updateSubtitle" style="font-size:11.5px; color:var(--muted); margin-top:2px;">从 GitHub Releases 获取 Course2Notion 最新正式版</div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="btn btn-primary btn-xs" id="btnCheckUpdate" onclick="checkUpdateUI()">🔄 检查更新</button>
+          <button class="btn btn-success btn-xs hidden" id="btnDownloadUpdate" onclick="downloadUpdateUI()">⬇️ 下载最新版安装包</button>
+          <button class="btn btn-secondary btn-xs" id="btnOpenRelease" onclick="openUpdateRelease()">🌐 打开发布页</button>
+        </div>
+      </div>
+      <div id="updateStatus" style="margin-top:10px; font-size:12.5px; color:var(--muted); line-height:1.6;">打开设置时会自动检查最新版本...</div>
+    </div>
+
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
         <div>
@@ -2874,6 +2913,79 @@ HTML_UI = r"""<!DOCTYPE html>
   function openFile(path) { window.pywebview.api.open_file_default(path); }
 
   let cachedProviders = [];
+  let updateChecked = false;
+  let updateInfo = null;
+  let updateBusy = false;
+
+  function _renderUpdateNotes(notes) {
+    const text = (notes || '').trim();
+    if (!text) return '';
+    const clip = text.length > 8000 ? text.slice(0, 8000) + '\n…（更新说明较长，完整内容请点「打开发布页」）' : text;
+    return `<details style="margin-top:8px;"><summary style="cursor:pointer;color:var(--primary);font-weight:600;">📝 查看更新说明</summary><pre style="margin-top:6px;white-space:pre-wrap;font-family:inherit;font-size:11.5px;line-height:1.55;max-height:220px;overflow:auto;background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:8px;color:#334155;">${esc(clip)}</pre></details>`;
+  }
+
+  async function checkUpdateUI(autoCheck) {
+    if (updateBusy) return;
+    updateBusy = true;
+    const btn = document.getElementById('btnCheckUpdate');
+    const dl = document.getElementById('btnDownloadUpdate');
+    const st = document.getElementById('updateStatus');
+    btn.disabled = true; btn.textContent = '⏳ 检查中...';
+    dl.classList.add('hidden');
+    st.textContent = '正在连接 GitHub 检查最新版本...';
+    try {
+      const res = await window.pywebview.api.check_for_update();
+      updateChecked = true;
+      if (!res.ok) {
+        st.innerHTML = `❌ ${esc(res.error || '检查更新失败')}`;
+        return;
+      }
+      updateInfo = res;
+      document.getElementById('updateSubtitle').textContent = `当前版本 v${res.current_version} · 最新正式版 v${res.latest_version}`;
+      if (!res.has_update) {
+        st.innerHTML = `✅ 当前已经是最新版 <b>v${esc(res.current_version)}</b>，无需更新。`;
+      } else {
+        const size = res.dmg_size ? ` · 安装包约 ${(res.dmg_size / 1048576).toFixed(1)} MB` : '';
+        st.innerHTML = `🆕 发现新版本 <b>v${esc(res.latest_version)}</b>（当前 v${esc(res.current_version)}）${size}<br>点右侧「⬇️ 下载最新版安装包」会自动下载并打开 DMG；把 Course2Notion 拖进「应用程序」覆盖即可完成更新。${_renderUpdateNotes(res.notes)}`;
+        dl.classList.remove('hidden');
+      }
+    } catch (e) {
+      st.textContent = '❌ 检查更新失败：' + e;
+    } finally {
+      updateBusy = false;
+      btn.disabled = false; btn.textContent = '🔄 检查更新';
+    }
+  }
+
+  async function downloadUpdateUI() {
+    if (updateBusy) return;
+    updateBusy = true;
+    const dl = document.getElementById('btnDownloadUpdate');
+    const st = document.getElementById('updateStatus');
+    dl.disabled = true; dl.textContent = '⏳ 正在下载...';
+    st.textContent = '正在从 GitHub 下载最新版安装包，完成后会自动打开 DMG，请稍候...';
+    try {
+      const res = await window.pywebview.api.download_update();
+      if (!res.ok) {
+        st.innerHTML = `❌ ${esc(res.error || '下载失败')}`;
+        return;
+      }
+      const reused = res.already_downloaded ? '（已存在完整文件，直接复用）' : '';
+      st.innerHTML = `✅ 已下载最新版安装包 <b>${esc(res.filename || '')}</b> 到 Downloads${reused}。<br><span style="color:var(--muted);">路径：${esc(res.path || '')}</span><br>已为你打开 DMG，把 Course2Notion 拖进「应用程序」并选择替换即可。`;
+      await window.pywebview.api.open_file_default(res.path);
+    } catch (e) {
+      st.textContent = '❌ 下载失败：' + e;
+    } finally {
+      updateBusy = false;
+      dl.disabled = false; dl.textContent = '⬇️ 下载最新版安装包';
+    }
+  }
+
+  function openUpdateRelease() {
+    const url = (updateInfo && updateInfo.release_url) || 'https://github.com/Super-Zane/Course2Notion/releases';
+    window.pywebview.api.open_url(url);
+  }
+
 
   function onProtoChange() {
     const proto = document.getElementById('provProto').value;
@@ -3025,6 +3137,11 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('setNotionParent').value = s.notion_parent_page_id || '';
     document.getElementById('setOutputDir').value = s.output_dir || '';
     document.getElementById('settingsEnvPath').textContent = '配置保存位置：' + (s.env_path || '');
+    try {
+      const ver = await window.pywebview.api.get_app_version();
+      if (!updateInfo) document.getElementById('updateSubtitle').textContent = `当前版本 v${ver} · 从 GitHub Releases 检查最新版`;
+    } catch (e) {}
+    if (!updateChecked) checkUpdateUI(true);
   }
 
   async function pickOutputDir() {
