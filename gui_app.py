@@ -1535,8 +1535,14 @@ class Course2NotionAPI:
         if not p.exists():
             return {"ok": False, "error": "文件不存在"}
         text = p.read_text(encoding="utf-8")
-        preview = text[:10000] + ("\n\n...（预览已截断，请点击复制或打开完整文件）" if len(text) > 10000 else "")
-        return {"ok": True, "name": p.name, "chars": len(text), "content": preview}
+        # 10,000 chars was far too small: the teacher handout alone can exceed
+        # that, so a merged file looked as if it contained only the handout.
+        limit = 500_000
+        truncated = len(text) > limit
+        preview = text[:limit]
+        if truncated:
+            preview += "\n\n...（文件超过 50 万字，预览已截断；请点击复制或打开完整文件）"
+        return {"ok": True, "name": p.name, "chars": len(text), "content": preview, "truncated": truncated}
 
     def open_in_finder(self, path: str) -> Dict[str, Any]:
         p = Path(path)

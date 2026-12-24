@@ -62,6 +62,14 @@ def _split_text_into_parts(text: str, max_chars: int) -> List[str]:
     return parts
 
 
+def _source_context_line(lesson_name: str, video_name: str) -> str:
+    """A copy-paste-friendly line identifying the lesson and source video."""
+    line = f"> 🎬 **本课**：{lesson_name}"
+    if video_name:
+        line += f" ｜ **视频文件**：{video_name}"
+    return line
+
+
 def _write_usage_guide(
     out_dir: Path,
     lesson_name: str,
@@ -72,6 +80,7 @@ def _write_usage_guide(
     merged_chars: int,
     has_prompt: bool,
     part_count: int,
+    video_name: str = "",
 ) -> Path:
     """Write a plain-Chinese README explaining every file and its usage."""
     guide = out_dir / USAGE_GUIDE
@@ -91,14 +100,15 @@ def _write_usage_guide(
         if part_count
         else f"如果文件夹里没有 `{SPLIT_DIR}/`，说明 `{MERGED_PACK}` 可以直接整篇发给 AI。"
     )
-    content = f"""<!-- course2notion-guide:v2 -->
+    video_line = f"- **视频文件**：{video_name}\n" if video_name else ""
+    content = f"""<!-- course2notion-guide:v3 -->
 # 先看这里：这些文件分别是什么？
 
 > 这是 Course2Notion 自动生成的**课程材料包**，不是最终笔记。  
 > 它把一节课拆成“老师讲义、录音逐字稿、画面板书”三份原始材料，方便你交给 AI 生成 Notion 笔记。文件已经改成中文名，并按编号排列。
 
 - **课程**：{lesson_name}
-- **课程时长**：{format_duration_human(total_duration)}
+{video_line}- **课程时长**：{format_duration_human(total_duration)}
 - **字数统计**：老师讲义约 {docx_chars:,} 字；课堂录音约 {ear_chars:,} 字；课堂画面约 {eye_chars:,} 字；三份合并后约 {merged_chars:,} 字。
 
 ## 一眼看懂每个文件
@@ -144,7 +154,7 @@ def ensure_usage_guide(out_dir: Path) -> Path:
     guide = out_dir / USAGE_GUIDE
     if guide.exists():
         try:
-            if "<!-- course2notion-guide:v2 -->" in guide.read_text(encoding="utf-8"):
+            if "<!-- course2notion-guide:v3 -->" in guide.read_text(encoding="utf-8"):
                 return guide
         except OSError:
             pass
@@ -166,6 +176,7 @@ def ensure_usage_guide(out_dir: Path) -> Path:
     parts_dir = out_dir / SPLIT_DIR
     part_count = len(list(parts_dir.glob("*.md"))) if parts_dir.exists() else 0
     lesson_name = st.get("lesson_name") or out_dir.name
+    video_name = Path(str(st.get("source_video") or "")).name
     duration = float(stats.get("duration_seconds") or 0)
     return _write_usage_guide(
         out_dir=out_dir,
@@ -177,6 +188,7 @@ def ensure_usage_guide(out_dir: Path) -> Path:
         merged_chars=_chars(MERGED_PACK, int(stats.get("merged_chars") or 0)),
         has_prompt=(out_dir / AI_PROMPT).exists(),
         part_count=part_count,
+        video_name=video_name,
     )
 
 
@@ -207,6 +219,10 @@ def build_delivery_package(
     # status.json -> hidden .course2notion/任务信息.json, old AI notes kept).
     migrate_legacy_output_dir(out_dir)
 
+    source_video_raw = str(status_data.get("source_video") or "").strip()
+    video_name = Path(source_video_raw).name if source_video_raw else ""
+    context_line = _source_context_line(lesson_name, video_name)
+
     # 1-3. Copy the three core source markdown files under plain-Chinese names
     out_docx = out_dir / TEACHER_HANDOUT
     out_ear = out_dir / EAR_TRANSCRIPT
@@ -215,6 +231,13 @@ def build_delivery_package(
     shutil.copy2(docx_md_path, out_docx)
     shutil.copy2(ear_md_path, out_ear)
     shutil.copy2(eye_md_path, out_eye)
+
+    # Put the lesson + source-video name at the very top of all three materials
+    # so an AI (or a human opening any single file) always knows which lesson it is.
+    for material_path in (out_docx, out_ear, out_eye):
+        material_text = material_path.read_text(encoding="utf-8")
+        if "🎬 **本课**：" not in material_text[:600]:
+            material_path.write_text(context_line + "\n\n" + material_text, encoding="utf-8")
 
     docx_text = out_docx.read_text(encoding="utf-8")
     ear_text = out_ear.read_text(encoding="utf-8")
@@ -225,7 +248,12 @@ def build_delivery_package(
         f"# 全部合并版：{lesson_name}\n\n"
         f"> 本文件只是 `{TEACHER_HANDOUT}` + `{EAR_TRANSCRIPT}` + `{EYE_VISUAL}` 的完整合并版，"
         "内容与三份独立文件相同，仅用于一次性发给 AI；不需要重复阅读。\n\n"
-        f"- 课程时长：{format_duration_human(total_duration)}\n"
+        "## 📑 本文件包含三部分（往下翻就能看到）\n\n"
+        "1. **老师原版讲义** —— 从下方开始，没有时间线\n"
+        "2. **课堂录音逐字稿** —— 搜索 `【材料二` 或 `课堂录音逐字稿`，带时间线\n"
+        "3. **课堂画面板书** —— 搜索 `【材料三` 或 `课堂画面板书`，带时间线\n\n"
+        + (f"- 视频文件：{video_name}\n" if video_name else "")
+        + f"- 课程时长：{format_duration_human(total_duration)}\n"
         f"- 老师原版讲义：{len(docx_text):,} 字\n"
         f"- 课堂录音逐字稿：{len(ear_text):,} 字\n"
         f"- 课堂画面板书：{len(eye_text):,} 字\n\n"
@@ -261,6 +289,9 @@ def build_delivery_package(
             part_header = (
                 f"<!-- 第 {i} 部分 / 共 {total_parts} 部分 | 课程：{lesson_name} | "
                 f"本段字数：{len(chunk_text):,} -->\n\n"
+                f"> 📦 拆分版：这是 `{MERGED_PACK}` 的第 {i}/{total_parts} 部分，"
+                "仅因为合并版太长而切开，内容仍是同一份全部材料。请按顺序发给 AI。"
+                + (f" ｜ 视频：{video_name}" if video_name else "") + "\n\n"
             )
             p_path.write_text(part_header + chunk_text, encoding="utf-8")
             part_files.append(p_path)
@@ -347,6 +378,8 @@ def build_delivery_package(
             rendered_prompt = rendered_prompt.replace(key, val)
 
         rendered_prompt = localize_prompt_text(rendered_prompt, total_parts=len(part_files))
+        if "🎬 **本课**：" not in rendered_prompt[:1000]:
+            rendered_prompt = context_line + "\n\n" + rendered_prompt
         out_prompt.write_text(rendered_prompt, encoding="utf-8")
 
     # 6b. Explain every file in plain Chinese so the folder is self-documenting.
@@ -360,6 +393,7 @@ def build_delivery_package(
         merged_chars=len(merged_text),
         has_prompt=out_prompt.exists(),
         part_count=len(part_files),
+        video_name=video_name,
     )
 
     # 7. Write internal task info into a hidden folder (keeps the visible root tidy)

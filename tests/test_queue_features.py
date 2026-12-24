@@ -324,7 +324,7 @@ class QueueFeatureTests(unittest.TestCase):
             docx_md_path=docs,
             ear_md_path=ear,
             eye_md_path=eye,
-            status_data={"lesson_name": "自定义课程"},
+            status_data={"lesson_name": "自定义课程", "source_video": "/tmp/我的专属视频.mp4"},
             settings=self.settings,
             tmp_dir=tmp_dir,
             keep_tmp=True,
@@ -346,6 +346,11 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertIn("课堂画面板书", guide)
         self.assertIn("推荐怎么用", guide)
         self.assertIn("纯转录模式", guide)
+        self.assertIn("我的专属视频.mp4", guide)
+        for name in (outnames.TEACHER_HANDOUT, outnames.EAR_TRANSCRIPT, outnames.EYE_VISUAL, outnames.MERGED_PACK):
+            text = (out / name).read_text(encoding="utf-8")
+            self.assertIn("我的专属视频.mp4", text, name)
+            self.assertIn("自定义课程", text, name)
 
     def test_exporter_splits_into_chinese_parts_and_prompt_uses_new_names(self):
         root = Path(self.tmp.name)
@@ -361,7 +366,7 @@ class QueueFeatureTests(unittest.TestCase):
             docx_md_path=docs,
             ear_md_path=ear,
             eye_md_path=eye,
-            status_data={"lesson_name": "分段课程"},
+            status_data={"lesson_name": "分段课程", "source_video": "/tmp/分段视频.mp4"},
             settings=self.settings,
             tmp_dir=tmp_dir,
             keep_tmp=True,
@@ -380,6 +385,30 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertNotIn("00_teacher_docx.md", prompt)
         self.assertNotIn("parts/part1.md", prompt)
         self.assertIn(outnames.SPLIT_DIR, (out / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
+
+        merged = (out / outnames.MERGED_PACK).read_text(encoding="utf-8")
+        self.assertIn("## 📑 本文件包含三部分", merged)
+        self.assertIn("【材料一", merged)
+        self.assertIn("【材料二", merged)
+        self.assertIn("【材料三", merged)
+        self.assertIn("老师讲义" * 50, merged)
+        self.assertIn("录音逐字稿" * 50, merged)
+        self.assertIn("画面板书" * 50, merged)
+        self.assertIn("拆分版", parts[0].read_text(encoding="utf-8"))
+        self.assertIn("分段视频.mp4", parts[0].read_text(encoding="utf-8"))
+        self.assertIn("分段视频.mp4", parts[1].read_text(encoding="utf-8"))
+        self.assertIn("分段视频.mp4", prompt)
+
+    def test_preview_shows_full_merged_file_not_only_first_10k(self):
+        api = gui_app.Course2NotionAPI()
+        p = Path(self.tmp.name) / "big_merged.md"
+        content = "A" * 15_000 + "\n【材料二·录音逐字稿】\n" + "B" * 15_000 + "\n【材料三·课堂画面板书】\n" + "C" * 15_000
+        p.write_text(content, encoding="utf-8")
+        res = api.read_file_preview(str(p))
+        self.assertTrue(res["ok"])
+        self.assertGreater(len(res["content"]), 45_000)
+        self.assertIn("【材料三", res["content"])
+        self.assertFalse(res["truncated"])
 
     def test_migrate_legacy_output_and_history_scan(self):
         api = gui_app.Course2NotionAPI()
@@ -437,7 +466,7 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertIn(outnames.MERGED_PACK, prompt)
         self.assertIn(outnames.SPLIT_DIR, prompt)
         self.assertNotIn(outnames.PREVIOUS_MERGED_PACK, prompt)
-        self.assertIn("<!-- course2notion-guide:v2 -->", (d / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
+        self.assertIn("<!-- course2notion-guide:v3 -->", (d / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
         st = outnames.load_output_status(d)
         self.assertEqual(st["stats"]["split_parts"], [outnames.split_part_relpath(1, 2), outnames.split_part_relpath(2, 2)])
         self.assertEqual(st["output_layout"], "chinese-v2")
