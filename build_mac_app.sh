@@ -36,6 +36,29 @@ else
   exit 1
 fi
 
+# 2b. Embed a C2N-branded copy of Python.app.
+# Python.framework's bin/python is only a trampoline that re-execs Resources/Python.app;
+# therefore the running process would otherwise be identified as org.python.python
+# (Python rocket icon in Cmd+Tab, Dock and notifications).  Embedding a copy with our
+# bundle id / name / icon makes LaunchServices identify the process as Course2Notion.
+PYTHON_REAL="$("$PROJECT_DIR/.venv/bin/python" -c 'import os,sys; print(os.path.realpath(sys.executable))')"
+PYTHON_FRAMEWORK_VERSION="$(dirname "$(dirname "$PYTHON_REAL")")"
+PYTHON_APP_SRC="$PYTHON_FRAMEWORK_VERSION/Resources/Python.app"
+PYTHON_APP_DST="$APP_PATH/Contents/Resources/Python.app"
+if [[ ! -d "$PYTHON_APP_SRC" ]]; then
+  echo "❌ 未找到 Python.app（来自 $PYTHON_REAL）"
+  exit 1
+fi
+cp -R "$PYTHON_APP_SRC" "$PYTHON_APP_DST"
+rm -rf "$PYTHON_APP_DST/Contents/_CodeSignature"
+PY_PLIST="$PYTHON_APP_DST/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string local.course2notion.app.desktop "$PY_PLIST"
+plutil -replace CFBundleName -string Course2Notion "$PY_PLIST"
+plutil -replace CFBundleDisplayName -string Course2Notion "$PY_PLIST"
+plutil -replace CFBundleIconFile -string AppIcon.icns "$PY_PLIST"
+cp "$ICON_ICNS" "$PYTHON_APP_DST/Contents/Resources/AppIcon.icns"
+codesign --force --deep --sign - "$PYTHON_APP_DST"
+
 # 3. Bundle static ffmpeg/ffprobe if placed in ./bin/ (or symlink/copy local binaries for self-contained use)
 if [[ -f "$PROJECT_DIR/bin/ffmpeg" ]]; then
   cp "$PROJECT_DIR/bin/ffmpeg" "$APP_PATH/Contents/Resources/bin/ffmpeg"
@@ -84,14 +107,20 @@ int main(int argc, char *argv[]) {
     char path_env[PATH_MAX * 2];
     snprintf(path_env, sizeof(path_env), "%s:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", bin_dir);
 
+    char python_launcher[PATH_MAX];
+    snprintf(python_launcher, sizeof(python_launcher), "%s/.venv/bin/python", app_dir);
+
     char python_bin[PATH_MAX];
-    snprintf(python_bin, sizeof(python_bin), "%s/.venv/bin/python", app_dir);
+    snprintf(python_bin, sizeof(python_bin), "%s/Resources/Python.app/Contents/MacOS/Python", contents_dir);
 
     char gui_script[PATH_MAX];
     snprintf(gui_script, sizeof(gui_script), "%s/gui_app.py", app_dir);
 
     setenv("PATH", path_env, 1);
     setenv("PYTHONUNBUFFERED", "1", 1);
+    /* Make sys.executable / sys.prefix point to the bundled .venv while the
+       actual Mach-O bundle is our C2N-branded Python.app copy. */
+    setenv("__PYVENV_LAUNCHER__", python_launcher, 1);
     chdir(app_dir);
 
     char **new_argv = (char **)calloc((size_t)(argc + 3), sizeof(char *));
@@ -118,16 +147,6 @@ if [[ -f "$ICON_ICNS" ]]; then
   cp "$ICON_ICNS" "$APP_PATH/Contents/Resources/AppIcon.icns"
 fi
 
-# 5b. Bundle the C2N-icon notification helper (custom terminal-notifier copy)
-NOTIFIER_SRC="$PROJECT_DIR/assets/Course2NotionNotifier.app"
-NOTIFIER_DST="$APP_PATH/Contents/Resources/Course2NotionNotifier.app"
-if [[ -d "$NOTIFIER_SRC" ]]; then
-  rm -rf "$NOTIFIER_DST"
-  cp -R "$NOTIFIER_SRC" "$NOTIFIER_DST"
-  codesign --force --deep --sign - "$NOTIFIER_DST"
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$NOTIFIER_DST"
-fi
-
 # 6. Write Info.plist
 cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
@@ -151,9 +170,9 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>4.5.0</string>
+  <string>4.5.1</string>
   <key>CFBundleVersion</key>
-  <string>15</string>
+  <string>16</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -182,18 +201,20 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
 PLIST
 
 codesign --force --sign - "$APP_PATH"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_PATH"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+"$LSREGISTER" -f "$PYTHON_APP_DST"
+"$LSREGISTER" -f "$APP_PATH"
 touch "$APP_PATH"
 echo "✅ 已打包独立版 Course2Notion.app: $APP_PATH"
 
 if [[ "$MAKE_DMG" == "--dmg" ]]; then
   DMG_STAGE="$PROJECT_DIR/work/_dmg_stage"
-  DMG_OUT="$OUT_DIR/Course2Notion-v4.5.0-arm64.dmg"
+  DMG_OUT="$OUT_DIR/Course2Notion-v4.5.1-arm64.dmg"
   rm -rf "$DMG_STAGE" "$DMG_OUT"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_PATH" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "Course2Notion v4.5.0" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  hdiutil create -volname "Course2Notion v4.5.1" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
   rm -rf "$DMG_STAGE"
   echo "💿 已生成 macOS 安装包: $DMG_OUT"
 fi

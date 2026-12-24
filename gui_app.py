@@ -63,33 +63,101 @@ def _copy_to_clipboard(text: str) -> None:
     subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
 
 
-def _send_notification(title: str, message: str) -> None:
-    """Post a completion notification carrying the C2N icon.
+_NOTIFY_STATE: Dict[str, Any] = {"status": None}
+_NOTIFY_DELEGATE: Any = None
 
-    ``osascript display notification`` always shows a generic system icon.
-    We therefore ship a tiny customised copy of terminal-notifier (same
-    executable, own bundle id + C2N AppIcon) inside Resources and use it when
-    available; the AppleScript path stays as a last-resort fallback.
-    """
-    app_base = Path(__file__).resolve().parent
-    notifier_candidates = [
-        app_base.parent / "Course2NotionNotifier.app" / "Contents" / "MacOS" / "terminal-notifier",
-        app_base / "assets" / "Course2NotionNotifier.app" / "Contents" / "MacOS" / "terminal-notifier",
-    ]
-    for binary in notifier_candidates:
-        if binary.exists():
+
+def _setup_notifications() -> None:
+    """Register the foreground presenter and ask for notification permission once."""
+    global _NOTIFY_DELEGATE
+    if sys.platform != "darwin":
+        return
+    try:
+        from Foundation import NSObject
+        from UserNotifications import (
+            UNAuthorizationOptionAlert,
+            UNAuthorizationOptionSound,
+            UNAuthorizationStatusNotDetermined,
+            UNNotificationPresentationOptionBanner,
+            UNNotificationPresentationOptionList,
+            UNNotificationPresentationOptionSound,
+            UNUserNotificationCenter,
+        )
+    except Exception:
+        return
+
+    class _NotificationDelegate(NSObject):
+        def userNotificationCenter_willPresentNotification_withCompletionHandler_(
+            self, center, notification, completion_handler
+        ):
+            # Without this a foreground app silences its own notifications.
+            completion_handler(
+                UNNotificationPresentationOptionBanner
+                | UNNotificationPresentationOptionList
+                | UNNotificationPresentationOptionSound
+            )
+
+    center = UNUserNotificationCenter.currentNotificationCenter()
+    _NOTIFY_DELEGATE = _NotificationDelegate.alloc().init()
+    try:
+        center.setDelegate_(_NOTIFY_DELEGATE)
+    except Exception:
+        pass
+
+    def _on_settings(settings):
+        try:
+            status = int(settings.authorizationStatus())
+        except Exception:
+            return
+        _NOTIFY_STATE["status"] = status
+        if status == int(UNAuthorizationStatusNotDetermined):
+            def _on_granted(granted, error):
+                # 2 = authorized, 1 = denied
+                _NOTIFY_STATE["status"] = 2 if granted else 1
+
             try:
-                result = subprocess.run(
-                    [str(binary), "-title", title, "-message", message, "-group", "course2notion"],
-                    check=False,
-                    timeout=15,
-                    capture_output=True,
-                    text=True,
+                center.requestAuthorizationWithOptions_completionHandler_(
+                    UNAuthorizationOptionAlert | UNAuthorizationOptionSound,
+                    _on_granted,
                 )
-                if result.returncode == 0:
-                    return
             except Exception:
                 pass
+
+    try:
+        center.getNotificationSettingsWithCompletionHandler_(_on_settings)
+    except Exception:
+        pass
+
+
+def _send_notification(title: str, message: str) -> None:
+    """Post a completion notification with the app's own C2N icon.
+
+    UserNotifications is called from our C2N app bundle, so the notification
+    icon is the app icon. If macOS has not authorized notifications yet, we
+    keep the old osascript notification as a graceful fallback.
+    """
+    if sys.platform == "darwin" and _NOTIFY_STATE.get("status") in (2, 3, 4):
+        try:
+            from UserNotifications import (
+                UNMutableNotificationContent,
+                UNNotificationRequest,
+                UNUserNotificationCenter,
+            )
+
+            content = UNMutableNotificationContent.alloc().init()
+            content.setTitle_(title)
+            content.setBody_(message)
+            ident = "course2notion-" + uuid.uuid4().hex[:10]
+            request = UNNotificationRequest.requestWithIdentifier_content_trigger_(
+                ident, content, None
+            )
+            UNUserNotificationCenter.currentNotificationCenter().addNotificationRequest_withCompletionHandler_(
+                request, lambda error: None
+            )
+            return
+        except Exception:
+            pass
+
     safe_msg = message.replace('"', '\\"').replace("\n", " ")
     subprocess.run(
         ["osascript", "-e", f'display notification "{safe_msg}" with title "{title}"'],
@@ -667,6 +735,43 @@ class Course2NotionAPI:
                 self.queue = [q for q in self.queue if q["status"] in ("pending", "running", "paused")]
         return self.get_queue()
 
+    def clear_queue(self) -> Dict[str, Any]:
+        """Clear every task, including a paused/running one and all pending ones.
+
+        The active task is cancelled cooperatively (FFmpeg children get
+        SIGTERM, cloud polling raises TaskCancelled). Already exported
+        deliverables on disk are deliberately left untouched.
+        """
+        with self._lock:
+            count = len(self.queue)
+            was_running = self._queue_running
+            active_task = self._active_task_id
+            gate = self._gate if was_running else None
+        if count == 0 and not was_running and not active_task:
+            return {"ok": True, "cleared": 0, "queue": []}
+
+        self._push_undo(f"清空队列 {count} 个任务")
+        with self._lock:
+            self.queue = []
+            self._queue_paused = False
+            self._paused_headline = ""
+            self._active_task_id = ""
+            self.job["status"] = "idle"
+            self.job["progress"] = 0
+            self.job["active_task_id"] = ""
+            self.job["error"] = ""
+            self.job["headline"] = "🧹 队列已清空，等待添加新课程"
+            self.job["stages"] = {
+                "doc": "pending",
+                "media": "pending",
+                "cloud": "pending",
+                "export": "pending",
+            }
+        if gate is not None:
+            gate.cancel()
+        self._log("🧹 已清空队列（已输出的文件不会被删除）")
+        return {"ok": True, "cleared": count, "queue": self.get_queue()}
+
     def pause_job(self) -> Dict[str, Any]:
         """Pause the active queue item (FFmpeg children get SIGSTOP, cloud polls wait)."""
         with self._lock:
@@ -769,7 +874,12 @@ class Course2NotionAPI:
                     next_task = next((q for q in self.queue if q["status"] == "pending"), None)
                 if next_task is None:
                     break
-                self._execute_single_task(next_task)
+                try:
+                    self._execute_single_task(next_task)
+                except TaskCancelled:
+                    # Task was removed/queue cleared in the tiny window before
+                    # the worker marked it as active; continue to next loop.
+                    pass
                 # A deleted task cancels the current gate; give the next task a fresh one.
                 if self._gate is not None and self._gate.cancelled:
                     fresh = RunGate()
@@ -1732,6 +1842,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <div style="font-size:14px; font-weight:700;">📋 批量转录队列 (<span id="queueCount">0</span>)</div>
         <div style="display:flex; gap:8px;">
           <button class="btn btn-secondary btn-xs hidden" id="btnPauseQueue" onclick="togglePauseJob()">⏸ 暂停</button>
+          <button class="btn btn-danger btn-xs" id="btnClearQueue" onclick="clearQueue()">🧹 清空队列</button>
           <button class="btn btn-secondary btn-xs" onclick="clearFinishedQueue()">清理已完成</button>
           <button class="btn btn-primary btn-xs" id="btnRunQueue" onclick="startJob()">▶ 运行队列</button>
         </div>
@@ -2323,6 +2434,15 @@ HTML_UI = r"""<!DOCTYPE html>
     if (!pollTimer) { pollTimer = setInterval(pollJob, 700); pollJob(); }
   }
   async function clearFinishedQueue() { renderQueue(await window.pywebview.api.clear_finished_queue()); }
+  async function clearQueue() {
+    if (!confirm('确定清空全部任务吗？\n暂停中 / 运行中的任务会立即停止，排队中的任务也会移除；已输出的文件不会被删除。')) return;
+    const res = await window.pywebview.api.clear_queue();
+    if (!res || res.ok === false) return showToast('❌ ' + ((res && res.error) || '清空失败'));
+    renderQueue(res.queue || []);
+    if (!pollTimer) { pollTimer = setInterval(pollJob, 700); }
+    pollJob();
+    showToast(`🧹 已清空 ${res.cleared || 0} 个任务`);
+  }
   async function togglePauseJob() {
     const job = await window.pywebview.api.get_job_status();
     const res = job.queue_paused ? await window.pywebview.api.resume_job() : await window.pywebview.api.pause_job();
@@ -2758,6 +2878,7 @@ def _bind_native_drop(window: webview.Window, api: Course2NotionAPI) -> None:
         from PyObjCTools import AppHelper
 
         AppHelper.callAfter(_apply_macos_dock_icon)
+        AppHelper.callAfter(_setup_notifications)
     except Exception:
         pass
 

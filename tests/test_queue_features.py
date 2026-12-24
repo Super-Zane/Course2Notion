@@ -34,6 +34,8 @@ class QueueFeatureTests(unittest.TestCase):
         )
         self._orig_load = gui_app.Settings.load
         gui_app.Settings.load = classmethod(lambda cls: self.settings)
+        self._orig_notify = gui_app._send_notification
+        gui_app._send_notification = lambda *args, **kwargs: None
         self._orig = {
             name: getattr(gui_app, name)
             for name in (
@@ -96,6 +98,7 @@ class QueueFeatureTests(unittest.TestCase):
     def tearDown(self):
         set_gate(None)
         gui_app.Settings.load = self._orig_load
+        gui_app._send_notification = self._orig_notify
         for name, fn in self._orig.items():
             setattr(gui_app, name, fn)
         self.tmp.cleanup()
@@ -193,6 +196,35 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertEqual(job["status"], "idle")
         self.assertEqual(job["error"], "")
         self.assertNotIn("❌", "\n".join(job["logs"]))
+
+    def test_clear_queue_after_pause_clears_active_and_pending_and_can_undo(self):
+        api = gui_app.Course2NotionAPI()
+        doc1, video1, doc2, video2 = self._make_inputs("笔记C1.pdf", "第C1节.mp4", "笔记C2.pdf", "第C2节.mp4")
+        api.add_paths([doc1, video1])
+        api.new_group()
+        api.add_paths([doc2, video2])
+        api.enqueue_staged()
+        self.assertEqual(len(api.get_queue()), 2)
+        self.assertTrue(api.start_job()["ok"])
+        self.assertTrue(self.started.wait(2.0))
+        self.assertTrue(api.pause_job()["ok"])
+        self.assertTrue(self._wait_until(lambda: api.get_job_status()["queue"][0]["status"] == "paused", 2.0))
+
+        res = api.clear_queue()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["cleared"], 2)
+        self.assertEqual(api.get_queue(), [])
+        self.assertTrue(self._wait_until(lambda: not api.get_job_status()["queue_running"], 3.0))
+        job = api.get_job_status()
+        self.assertEqual(job["status"], "idle")
+        self.assertEqual(job["error"], "")
+        self.assertEqual(job["progress"], 0)
+
+        # Cmd+Z restores them as pending (not fake paused/running ghosts).
+        undo = api.undo_action()
+        self.assertTrue(undo["ok"])
+        self.assertEqual(len(undo["queue"]), 2)
+        self.assertEqual([q["status"] for q in undo["queue"]], ["pending", "pending"])
 
     def test_second_batch_with_doc_first_starts_next_group(self):
         api = gui_app.Course2NotionAPI()
