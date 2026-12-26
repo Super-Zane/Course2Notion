@@ -361,6 +361,18 @@ class QueueFeatureTests(unittest.TestCase):
         actual = gui_app.Course2NotionAPI()._resolve_work_root(old, "lesson", Path("new.mp4"), [])
         self.assertNotEqual(actual, old)
 
+    def test_external_volume_and_private_source_labels(self):
+        import errno
+        from unittest.mock import patch
+        from exporter import source_labels
+        self.assertEqual(source_labels("> 来源文件：`/local/path/example.pdf`（共 2 页）"),
+                         "> 来源文件：`example.pdf`（共 2 页）")
+        with patch.object(Path, "hardlink_to", side_effect=OSError(errno.ENOTSUP, "unsupported")):
+            first = self.export_single()
+            second = self.export_single()
+        self.assertTrue(first.exists() and second.exists())
+        self.assertNotEqual(first, second)
+
     def test_manual_notes_do_not_overwrite_or_add_visible_files(self):
         from unittest.mock import patch
         import note_synthesizer as notes

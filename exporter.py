@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import errno
+import re
 import shutil
 import uuid
 
@@ -21,6 +23,15 @@ DEFAULT_REQUEST = (
     "未指定笔记库或没有写入权限时，请先输出笔记，不要自行选择其他位置。"
     "保留原有时间戳，区分原话、纠正和推测，听不清的地方标为待核实。"
 )
+
+
+def source_labels(text: str) -> str:
+    """Preserve document basenames and page counts, never share their local paths."""
+    return re.sub(
+        r"(?m)^(> 来源文件：`)(/[^\n`]+)(`)",
+        lambda m: m[1] + Path(m[2]).name + m[3],
+        text,
+    )
 
 
 def render_request(skill_id: str, lesson: str, stats: dict) -> str:
@@ -76,6 +87,16 @@ def publish_file(base: Path, text: str, metadata: dict) -> Path:
                 return target
             except FileExistsError:
                 index += 1
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.EXDEV, errno.ENOSYS):
+                    raise
+                # Some external and network volumes cannot create hard links.
+                try:
+                    with target.open("x", encoding="utf-8") as dest:
+                        dest.write(body)
+                    return target
+                except FileExistsError:
+                    index += 1
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -88,6 +109,7 @@ def build_delivery_package(
     """The optional output_dir is the sequence-prefixed base path from the queue."""
     base = output_dir or settings.output_dir / (datetime.now().strftime("%Y%m%d_") + sanitize_filename(lesson_name))
     texts = [p.read_text(encoding="utf-8").strip() for p in (docx_md_path, ear_md_path, eye_md_path)]
+    texts[0] = source_labels(texts[0])
     duration = format_duration_human(total_duration)
     video = Path(str(status_data.get("source_video") or "")).name
     title = f"# {lesson_name}"
