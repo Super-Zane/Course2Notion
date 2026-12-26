@@ -11,6 +11,7 @@ import uuid
 from config import Settings
 import output_names as names
 import material_archive
+import visual_index
 from lesson_review import review
 from quality import audit
 from utils import format_duration_human, now_iso, sanitize_filename, save_json
@@ -21,11 +22,19 @@ SECTIONS = (
     (names.EYE_VISUAL, "材料三 · 课堂画面板书"),
 )
 MATERIALS = "<!-- c2n-materials -->"
-DEFAULT_REQUEST = (
-    "请用以下课程材料整理一份复习笔记，按我指定的模板和 Notion 笔记库处理。"
-    "未指定笔记库或没有写入权限时，请先输出笔记，不要自行选择其他位置。"
-    "保留原有时间戳，区分原话、纠正和推测，听不清的地方标为待核实。"
-)
+
+
+def source_report(records, issues, figures, scenes):
+    """Facts only. The recipient chooses its own note format and destination."""
+    lines = [f"> 来源核验 · 原件 {len(records)} 份 · 图示定位 {figures} 处 · 画面描述 {scenes} 条 · 待核实 {len(issues)} 项"]
+    for i,rec in enumerate(records,1):
+        pages = f"{rec['pages']} 页" if rec.get("pages") else "页数未记录"
+        pending = "、".join(map(str,rec.get("review_pages",[]))) or "无"
+        lines.append(f"> {i}. {Path(rec['name']).name} · {pages} · OCR {rec.get('ocr','未记录')} · 待核页 {pending}")
+    lines += ["> 疑点 · "+x for x in issues[:12]]
+    if len(issues)>12:
+        lines.append(f"> 其余 {len(issues)-12} 项见本机自动核验报告。")
+    return "\n".join(lines)
 
 
 def source_labels(text: str) -> str:
@@ -39,7 +48,7 @@ def source_labels(text: str) -> str:
 
 def render_request(skill_id: str, lesson: str, stats: dict) -> str:
     if not skill_id or skill_id == "none":
-        return DEFAULT_REQUEST
+        return ""
     from skills import get_skill_by_id
 
     skill = get_skill_by_id(skill_id)
@@ -130,6 +139,24 @@ def build_delivery_package(
     else:
         texts[1],texts[2],checks = review(*texts, settings.diarization_mode, base.parent)
     kind = status_data.get("media_kind") or ("video" if total_duration else "doc_only")
+    client = None
+    if precision_result and status_data.get("describe_handouts") is True and records:
+        from precision import Session, credentials
+        client = Session(credentials(settings), docx_md_path.parent/"requests", settings.review_limit)
+    try:
+        index, alerts, figures, scenes = visual_index.build(
+            sources, records, texts, total_duration, docx_md_path.parent/"figure-labels",
+            client.describe if client else None)
+    finally:
+        if client:
+            client.client.close()
+    if client:
+        usage = precision_result["summary"]
+        usage["calls"] += client.calls
+        usage["reused"] += client.hits
+        usage["usd"] = client.used
+    checks["visual_issues"] = alerts
+    checks["visual_counts"] = {"figures":figures, "scenes":scenes}
     report, overview, issues = audit(texts,total_duration,records,checks,kind,
                                      precision_result["summary"] if precision_result else {})
     def archive(folder):
@@ -143,22 +170,21 @@ def build_delivery_package(
     if total_duration:
         title += f"\n\n> {duration}"
     materials = "\n\n".join(f"## {heading}\n\n{value}" for (_, heading), value in zip(SECTIONS, texts) if value)
+    if index:
+        materials += "\n\n" + index
     stats = {
         "duration_seconds": round(total_duration, 2), "duration_human": duration,
         "docx_chars": len(texts[0]), "ear_chars": len(texts[1]), "eye_chars": len(texts[2]),
-        "merged_chars": len(materials),
+        "merged_chars": len(materials), "figure_count": figures, "scene_count": scenes,
     }
     selected = skill_id if skill_id is not None else settings.default_skill_id
     request = render_request(selected, lesson_name, stats)
-    if records or checks["corrections"]:
-        request += "\n\n保留原页码和时间戳。原识别只用于追溯，待核实项不可作为确定答案。"
-    if issues:
-        request += "\n\n自动核验发现疑点，请勿把待核实内容当作答案或据此判断学员掌握程度。\n"
-        request += "\n".join("- "+issue for issue in issues[:12])
-        if len(issues)>12:
-            request += "\n其余疑点见本机自动核验报告。"
+    header = [title]
+    if request:
+        header.append(request)
+    header.append(source_report(records, issues, figures, scenes))
     result = publish_file(
-        base, f"{title}\n\n{request}\n\n{MATERIALS}\n\n{materials}",
+        base, "\n\n".join([*header, MATERIALS, materials]),
         {**status_data, "lesson_name": lesson_name, "skill_id": selected,
          "completed_at": now_iso(), "stats": stats, "archive_count":len(records),
          "review_count":len(issues),"quality_summary":overview},
