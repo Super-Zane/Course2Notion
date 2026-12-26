@@ -650,6 +650,7 @@ class Course2NotionAPI:
         auto_synthesize: bool = False,
         workflow: str = "standard",
         align_speakers: bool = False,
+        describe_handouts: bool = False,
     ) -> Dict[str, Any]:
         """Convert each lesson group + its handouts into one ordered queue task."""
         if not self.staged_files:
@@ -683,6 +684,7 @@ class Course2NotionAPI:
                 "auto_synthesize": bool(auto_synthesize),
                 "workflow": workflow if media else "standard",
                 "align_speakers": bool(media and workflow=="precision" and align_speakers),
+                "describe_handouts": bool(media and docs and workflow=="precision" and describe_handouts is True),
                 "status": "pending",
                 "progress": 0,
                 "output_dir": "",
@@ -890,6 +892,7 @@ class Course2NotionAPI:
         auto_synthesize: bool = False,
         workflow: str = "standard",
         align_speakers: bool = False,
+        describe_handouts: bool = False,
     ) -> Dict[str, Any]:
         """Enqueue staged files (if any) and start processing the batch queue."""
         self.settings = Settings.load()
@@ -915,6 +918,7 @@ class Course2NotionAPI:
                 skill_id=skill_id,
                 diarization_mode=diarization_mode,
                 auto_synthesize=auto_synthesize, workflow=workflow, align_speakers=align_speakers,
+                describe_handouts=describe_handouts,
             )
             if not enq.get("ok"):
                 return enq
@@ -1072,6 +1076,7 @@ class Course2NotionAPI:
             status["lesson_name"] = lesson_name
             status["workflow"] = "precision" if is_precision else "standard"
             status["media_kind"] = media_kind
+            status["describe_handouts"] = is_precision and task.get("describe_handouts") is True
             if is_precision:
                 status["source_video"] = str(primary_media)
             status.setdefault("source_video", str(primary_media) if primary_media else None)
@@ -1579,6 +1584,8 @@ class Course2NotionAPI:
                 _copy_to_clipboard(item.text)
             elif action == "preview":
                 return {"ok": True, "content": item.text}
+            elif action == "whole":
+                return self.open_in_finder(str(p))
             elif action == "finder":
                 files = delivery_parts.reveal_files(p, key, parts)
                 return self.open_in_finder(str(files[index]))
@@ -1629,6 +1636,8 @@ class Course2NotionAPI:
                     "review_count": st.get("review_count",0),
                     "audit": str(outnames.status_path(d).parent / "自动核验.md") if st.get("quality_summary") else "",
                     "summary": st.get("quality_summary",""),
+                    "figures": stats.get("figure_count",0),
+                    "scenes": stats.get("scene_count",0),
                     "seconds": stats.get("duration_seconds", 0),
                     "notes": [
                         {"name": n.name, "path": str(n)}
@@ -2175,18 +2184,19 @@ HTML_UI = r"""<!DOCTYPE html>
           向 OpenAI 发送音频片段、抽帧与讲义节选，按 API 用量计费。仅讲义时本机解析。
           <button class="btn btn-secondary btn-xs" id="budgetHint" onclick="switchTab('settings')">设置密钥与预算</button><br>
           <label><input type="checkbox" id="alignSpeakers">另发音轨到 AssemblyAI 对齐说话人（独立计费）</label>
-          不勾选时按片段标时间，不猜师生身份。
+          <label><input type="checkbox" id="describeHandouts">将讲义图块发给 OpenAI 逐图描述（可能包含整页，另计入本课预算）</label>
+          未勾选时讲义图片仅在本机分类。图示索引仅写文字。
         </div>
       </div>
       <div class="quick-bar">
         <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
           <button class="btn btn-secondary" onclick="pickFiles()">＋ 添加文件</button>
-          <select id="workSkillSelect" onchange="updateSkillHint()" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text); max-width:260px;" title="选择本次输出提示词所用的笔记 Skill"></select>
+          <select id="workSkillSelect" onchange="updateSkillHint()" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text); max-width:260px;" title="输出方式 · 仅转录或附加可选模板"></select>
           <select id="workSceneMode" style="border:1px solid var(--border); border-radius:10px; padding:8px 10px; font-size:12.5px; background:white; color:var(--text);" title="选择说话人角色场景模式">
-            <option value="course">🎓 课堂模式（老师 / 学生）</option>
+            <option value="course">🎓 中德课堂（老师 / 学生）</option>
             <option value="meeting">💼 会议模式（主讲 / 参会者）</option>
             <option value="interview">🎙️ 访谈模式（嘉宾 / 主持人）</option>
-            <option value="generic">🗣️ 通用模式（说话人 A / B）</option>
+            <option value="generic">🗣️ 通用模式（中英德 · 说话人编号）</option>
           </select>
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
@@ -2196,7 +2206,7 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <div id="skillHintBar" style="margin-top:10px; padding:7px 12px; border-radius:10px; font-size:12px; line-height:1.45; background:rgba(15,23,42,0.035); border:1px solid rgba(15,23,42,0.06); color:var(--muted);">
-        <span id="skillHintText">每节课保留一个完整文件。长课可在「发给 AI」分份复制，不自动调用笔记模型。</span>
+        <span id="skillHintText">每组一个 MD，含转录、图示线索和核验结果。可直接配合外部 Skill 使用。</span>
       </div>
 
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-top:12px;">
@@ -2287,7 +2297,7 @@ HTML_UI = r"""<!DOCTYPE html>
           <button id="refreshLibrary" class="btn btn-secondary btn-xs" onclick="refreshHistory()">刷新</button>
         </div>
       </div>
-      <div class="library-tip">按编号依次发给同一个 AI，复制后自动选中下一份。点「分段文件」可在访达中一次查看各份。</div>
+      <div class="library-tip">上传文件请点「完整 MD」。分次粘贴请按编号发到同一对话，复制后自动选中下一份。</div>
       <div id="historyNotice" role="status" class="library-tip" hidden></div>
       <div id="historyContainer"></div>
       <div id="noResults" hidden>未找到匹配的课程</div>
@@ -2573,7 +2583,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const workSel = document.getElementById('workSkillSelect');
     if (workSel) {
       const cur = workSel.value || defaultSkillId || 'none';
-      const noneOpt = '<option value="none">📄 直接发给 AI（通用指令）</option>';
+      const noneOpt = '<option value="none">📄 仅转录（无笔记指令）</option>';
       workSel.innerHTML = noneOpt + cachedSkills.map(s => `<option value="${esc(s.id)}">${esc(s.icon || '📝')} ${esc(s.name)}</option>`).join('');
       if (cur === 'none') workSel.value = 'none';
       else if (cur && cachedSkills.some(s => s.id === cur)) workSel.value = cur;
@@ -2770,7 +2780,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <div style="display:flex; flex-direction:column; gap:6px; flex:1; min-width:0;">
           <div class="file-left">
             <span class="kind-tag ${cls}">${label}${(q.status === 'running' || q.status === 'paused') ? ' ' + q.progress + '%' : ''}</span>
-            <span class="kind-tag q-pending">${q.media_kind==='doc_only'?'本机讲义':q.workflow==='precision'?(q.align_speakers?'OpenAI + 对齐':'OpenAI 精校'):'常规'}</span>
+            <span class="kind-tag q-pending">${q.media_kind==='doc_only'?'本机讲义':q.workflow==='precision'?((q.align_speakers?'OpenAI + 对齐':'OpenAI 精校')+(q.describe_handouts?' + 讲义图':'')):'常规'}</span>
             ${q.sequence ? `<span class="kind-tag q-pending" title="队列顺序号，同时用于输出文件名前缀">#${String(q.sequence).padStart(2, '0')}</span>` : ''}
             <span class="file-name">${esc(q.title)}</span>
             <span class="file-meta">${q.doc_paths.length ? '+ ' + q.doc_paths.length + ' 份讲义' : ''}</span>
@@ -2853,7 +2863,7 @@ HTML_UI = r"""<!DOCTYPE html>
       bar.style.background = 'rgba(15, 23, 42, 0.035)';
       bar.style.borderColor = 'rgba(15, 23, 42, 0.06)';
       txt.style.color = 'var(--muted)';
-      txt.textContent = '每节课保留一个完整文件。长课可在「发给 AI」分份复制，不自动调用笔记模型。';
+      txt.textContent = '每组一个 MD，含转录、图示线索和核验结果。可直接配合外部 Skill 使用。';
     } else {
       bar.style.background = 'rgba(79, 70, 229, 0.055)';
       bar.style.borderColor = 'rgba(79, 70, 229, 0.14)';
@@ -2872,7 +2882,8 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById('workSceneMode').value || 'course',
       autoSyn,
       document.getElementById('usePrecision').checked ? 'precision' : 'standard',
-      document.getElementById('alignSpeakers').checked
+      document.getElementById('alignSpeakers').checked,
+      document.getElementById('describeHandouts').checked
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged(res.groups || []);
@@ -2923,7 +2934,8 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById('workSceneMode').value || 'course',
       autoSyn,
       document.getElementById('usePrecision').checked ? 'precision' : 'standard',
-      document.getElementById('alignSpeakers').checked
+      document.getElementById('alignSpeakers').checked,
+      document.getElementById('describeHandouts').checked
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged(await window.pywebview.api.get_staged_groups());
@@ -3114,9 +3126,9 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('totals').textContent=entries.length+' 节'+(seconds?' · '+Math.floor(seconds/3600)+' 小时 '+Math.floor(seconds%3600/60)+' 分钟':'');
     const auto=entries.find(e=>e.plan);
     if(cap==='' && auto) document.querySelector('#partLimit option').textContent=auto.plan.limit?nfmt(auto.plan.limit)+' 字（默认）':'不拆分（默认）';
-    const skillOptsHtml=cachedSkills.map(s=>`<option value="${escapeAttr(s.id)}" ${s.id===defaultSkillId?'selected':''}>${esc(s.name)}</option>`).join('');
+    const skillOptsHtml=[...cachedSkills].sort((a,b)=>Number(b.id==='builtin_general_record')-Number(a.id==='builtin_general_record')).map(s=>`<option value="${escapeAttr(s.id)}" ${s.id===defaultSkillId?'selected':''}>${esc(s.name)}</option>`).join('');
     box.innerHTML='<div class="library-cols"><span>课程 / 时长 / 字数 / 日期</span><span>发送顺序</span><span>操作</span></div>'+entries.map((e,i)=>{
-      const meta=[elapsed(e.seconds)||e.duration,e.plan?nfmt(e.deliverables[0].chars)+' 字':'',String(e.completed_at||'').slice(0,10)].filter(Boolean).join(' · ');
+      const meta=[elapsed(e.seconds)||e.duration,e.plan?nfmt(e.deliverables[0].chars)+' 字':'',String(e.completed_at||'').slice(0,10),e.figures?'图示 '+nfmt(e.figures):'',e.scenes?'画面 '+nfmt(e.scenes):''].filter(Boolean).join(' · ');
       const providerChips=cachedLLMTargets.map(t=>`<label class="llm-chip ${t.configured?'':'disabled'}"><input type="checkbox" class="llm-chk-${i}" value="${escapeAttr(t.id)}" ${t.configured?'':'disabled'} />${esc(t.label)}</label>`).join('');
       const legacy=e.plan?'':e.deliverables.map((d,j)=>`<div class="md-card"><span>${esc(d.rel)}</span><div class="md-actions"><button class="btn btn-xs btn-secondary" onclick="previewFile(courses[${i}].deliverables[${j}].path)">预览</button><button class="btn btn-xs btn-secondary" onclick="copyFile(courses[${i}].deliverables[${j}].path)">复制</button><button class="btn btn-xs btn-secondary" onclick="openFile(courses[${i}].deliverables[${j}].path)">打开</button><button class="btn btn-xs btn-secondary" onclick="syncNotion(courses[${i}].deliverables[${j}].path,courses[${i}].name)">同步 Notion</button></div></div>`).join('');
       return `<article id="lesson-${i}" class="lesson">
@@ -3127,13 +3139,13 @@ HTML_UI = r"""<!DOCTYPE html>
           <div class="lesson-actions">
           ${e.plan?`<button id="send-${i}" class="btn btn-primary" onclick="deliveryAction(${i},'copy')">复制</button>
             <button class="btn btn-secondary" onclick="deliveryAction(${i},'preview')">预览</button>
-            <button class="btn btn-secondary" onclick="deliveryAction(${i},'finder')">${e.plan.sizes.length>1?'分段文件':'访达打开'}</button>`:`<button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].path)">打开目录</button>`}
+            <button class="btn btn-secondary" title="在访达中选中完整文件" onclick="deliveryAction(${i},'whole')">完整 MD</button>`:`<button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].path)">打开目录</button>`}
             <button class="lesson-more" aria-controls="detail-${i}" aria-expanded="false" onclick="toggleDetails(${i},this)">更多 ▾</button>
           </div>
         </div>
         <div class="lesson-detail" id="detail-${i}" hidden>
           ${e.plan?`<div class="extra-actions">
-            <button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].path)">定位合并稿</button>
+            ${e.plan.sizes.length>1?`<button class="btn btn-secondary" onclick="deliveryAction(${i},'finder')">分段文件</button>`:''}
             <button class="btn btn-secondary" onclick="openFile(courses[${i}].path)">打开合并稿</button>
             ${e.archive?`<button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].archive)">老师原件</button>`:''}
             ${e.receipt?`<button class="btn btn-secondary" onclick="previewFile(courses[${i}].receipt)">原件清单${!e.audit && e.review_count?' · 待核实 '+Number(e.review_count):''}</button>`:''}
@@ -3458,7 +3470,10 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('standardHint').hidden=active;
     document.getElementById('precisionHint').hidden=!active;
     document.getElementById('workSceneMode').disabled=active;
-    if(!active) document.getElementById('alignSpeakers').checked=false;
+    if(!active) {
+      document.getElementById('alignSpeakers').checked=false;
+      document.getElementById('describeHandouts').checked=false;
+    }
   }
   function showBudget(s) {
     document.getElementById('budgetHint').textContent = s.precision_ready ? '每课约 $'+s.review_limit+' 上限 · 设置' : '未配置 · 去设置';

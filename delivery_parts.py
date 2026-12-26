@@ -39,11 +39,12 @@ def split_for_ai(text: str, title: str, limit: int) -> list[Part]:
         return [Part(text)]
     limit = max(limit, 1000)
     title = " ".join(title.split())[:80]
+    batch = hashlib.sha256(f"v2/{limit}/{text}".encode()).hexdigest()[:12]
     def prefix(i, count):
-        note = ("请保留本份要点、原句和时间戳，等收到全部材料再合并，暂不写入 Notion。"
+        note = ("材料尚未收齐，按同一批次和编号保存，等全部收到再处理。"
                 if i < count else
-                "这是最后一份。请核对编号，缺份先提示我补发。收齐后按第一份的要求合并去重，整理成一篇 Notion 笔记。")
-        return f"【{title} · 第 {i}/{count} 份】\n{note}\n\n"
+                "这是最后一份。先核对同一批次的全部编号，缺份或内容冲突仅报编号，收齐后按用户要求处理。")
+        return f"【{title} · 第 {i}/{count} 份 · 批次 {batch}】\n{note}\n\n"
 
     # Include instructions in every limit. Balance lengths to avoid a tiny last part.
     count = max(2, (len(text) + limit - 1) // limit)
@@ -68,7 +69,7 @@ def split_for_ai(text: str, title: str, limit: int) -> list[Part]:
 
 def prepare(path: Path, limit: int):
     text = path.read_text(encoding="utf-8")
-    key = hashlib.sha256(f"v1/{limit}/{path.name}/{text}".encode()).hexdigest()[:24]
+    key = hashlib.sha256(f"v2/{limit}/{path.name}/{text}".encode()).hexdigest()[:24]
     return key, split_for_ai(text, path.stem, limit)
 
 

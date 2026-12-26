@@ -125,7 +125,7 @@ def seconds(label):
 
 
 def audit(texts, duration, records, checks, kind, precision):
-    issues = list(precision.get("issues",[]))
+    issues = list(precision.get("issues",[])) + list(checks.get("visual_issues",[]))
     for item in records:
         for page in item["review_pages"]:
             issues.append(f"{item['name']} 第 {page} 页图文待核实")
@@ -151,6 +151,15 @@ def audit(texts, duration, records, checks, kind, precision):
             issues.append("身份待核实　"+"、".join(t for t in roles.values() if "待核实" in t))
         if kind=="video" and not TIMES.search(texts[2]):
             issues.append("未识别到带时间的课堂板书")
+    if kind=="video":
+        board = [seconds(t) for t in TIMES.findall(texts[2])]
+        if board!=sorted(board) or (duration and board and max(board)>duration+1):
+            issues.append("画面时间顺序或范围异常")
+    for item in records:
+        if item.get("page_source")=="PDF" and item.get("pages"):
+            actual=[page["page"] for page in item.get("detail",[])]
+            if actual!=list(range(1,item["pages"]+1)):
+                raise ValueError(item["name"]+" 原件页码缺失、重复或顺序异常")
     issues = list(dict.fromkeys(issues))
     fixed = sum(c["state"]!="待核实" for c in checks["corrections"])
     label = "OpenAI 中德精校" if precision else "常规转录"
@@ -168,6 +177,8 @@ def audit(texts, duration, records, checks, kind, precision):
         lines.append("自动检查未发现异常。")
     lines.extend(["", "## 检查范围", "", f"- 归档原件 {len(records)} 份，PDF 共 "+
                   str(sum(r["pages"] or 0 for r in records if r.get("page_source")=="PDF"))+" 页"])
+    counts = checks.get("visual_counts",{})
+    lines.append(f"- 图示定位 {counts.get('figures',0)} 处 · 带时间的画面描述 {counts.get('scenes',0)} 条。图数为检测结果，分类和相邻发言不构成答案。")
     if precision:
         lines.extend(["- 已检查时间窗首尾、抽帧时间与替换可逆性。仅核验实际抽取的画面。",
                       f"- OpenAI 估算累计费用 \u0024{precision['usd']:.4f}，实际以平台账单为准。其他服务单独计费。"])
