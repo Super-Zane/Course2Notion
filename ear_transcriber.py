@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -405,15 +406,18 @@ def _transcribe_openai_compat_provider(
     endpoint = f"{base_url}/audio/transcriptions"
     force_hours = total_duration >= 3600
 
-    # Split audio into 20-minute chunks if file > 20 MB (OpenAI Whisper limit is 25 MB)
+    # JSON-only file transcription has no segment timestamps. Keep a coarse
+    # position for replay without suggesting speaker labels or word timings.
+    json_only = model == "gpt-transcribe"
+    seg_len = 300.0 if json_only else 1200.0
     seg_dir = audio_path.parent / "_ear_segs"
     seg_files: List[Tuple[Path, float]] = []
-    if audio_path.stat().st_size > 20 * 1024 * 1024:
+    if audio_path.stat().st_size > 20 * 1024 * 1024 or (json_only and total_duration > seg_len):
         seg_dir.mkdir(parents=True, exist_ok=True)
-        seg_len = 1200.0  # 20 min
         offset = 0.0
         idx = 1
         while offset < total_duration - 0.5:
+            wait_if_paused()
             out_seg = seg_dir / f"seg_{idx:02d}.mp3"
             subprocess.run(
                 [
@@ -439,11 +443,11 @@ def _transcribe_openai_compat_provider(
             )
             with seg_path.open("rb") as f:
                 files = {"file": (seg_path.name, f, "audio/mpeg")}
-                data = {"model": model, "response_format": "verbose_json"}
+                data = {"model": model, "response_format": "json" if json_only else "verbose_json"}
                 resp = _request_with_retry(
                     client, "POST", endpoint, headers=headers, files=files, data=data
                 )
-                if resp.status_code == 400 and "verbose_json" in resp.text:
+                if not json_only and resp.status_code == 400 and "verbose_json" in resp.text:
                     f.seek(0)
                     resp = _request_with_retry(
                         client,
@@ -467,7 +471,10 @@ def _transcribe_openai_compat_provider(
             else:
                 txt = (res_json.get("text") or "").strip()
                 if txt:
-                    lines.append(f"{format_timestamp(seg_offset, force_hours=force_hours)} {txt}")
+                    stamp = format_timestamp(seg_offset, force_hours=force_hours)
+                    lines.append(f"{stamp} 【片段起点】{txt}")
+                elif json_only:
+                    lines.append(f"{format_timestamp(seg_offset, force_hours=force_hours)} 【片段起点】本段未识别出文字，待回听。")
 
     header = [
         "# 课堂录音逐字稿（中德英混说，按时间记录）",
@@ -478,6 +485,9 @@ def _transcribe_openai_compat_provider(
         "---",
         "",
     ]
+    if json_only:
+        header[0] = "# 课堂录音逐字稿"
+        header[3] = f"> 片段共 {len(lines)} 个。时间只表示片段起点，未区分说话人。"
     md = "\n".join(header + lines).strip() + "\n"
     meta = {
         "provider": f"{prov.get('name')}:{model}",
@@ -485,6 +495,14 @@ def _transcribe_openai_compat_provider(
         "char_count": len(md),
     }
     return md, meta
+
+
+def transcript_cache(cache_dir: Path, provider: str) -> Path:
+    """Keep opt-in OpenAI transcripts separate from legacy speaker-labelled ASR."""
+    if provider.startswith("prov:") and provider.endswith(":gpt-transcribe"):
+        tag = hashlib.sha256(provider.encode()).hexdigest()[:12]
+        return cache_dir / f"ear_gpt_transcribe_{tag}.md"
+    return cache_dir / "01_ear_transcript.md"
 
 
 def transcribe_ear(

@@ -32,7 +32,7 @@ from webview.dom import DOMEventHandler
 
 from config import Settings, save_user_env
 from doc_parser import parse_materials_to_markdown
-from ear_transcriber import transcribe_ear
+from ear_transcriber import transcribe_ear, transcript_cache
 from exporter import build_delivery_package, render_request
 import output_names as outnames
 import update_checker as updater
@@ -1058,7 +1058,7 @@ class Course2NotionAPI:
             wait_if_paused()
 
             # Stage 1B: FFmpeg Media
-            ear_md_path = cache_dir / "01_ear_transcript.md"
+            ear_md_path = transcript_cache(cache_dir, self.settings.ear_provider)
             eye_md_path = cache_dir / "02_eye_visual.md"
             artifacts = None
             total_duration = 0.0
@@ -1637,8 +1637,9 @@ class Course2NotionAPI:
             roles = p.get("roles") or []
             for m in p.get("models") or []:
                 if "ear" in roles and proto == "openai":
+                    hint = "5 分钟片段，无说话人标签" if m == "gpt-transcribe" else "OpenAI 兼容 ASR"
                     ear_opts.append(
-                        {"value": f"prov:{pid}:{m}", "label": f"🎧 [{pname}] {m} (OpenAI 兼容 ASR)"}
+                        {"value": f"prov:{pid}:{m}", "label": f"🎧 [{pname}] {m} ({hint})"}
                     )
                 if "eye" in roles and proto in ("openai", "anthropic", "gemini"):
                     proto_tag = "Claude 视觉" if proto == "anthropic" else ("Gemini" if proto == "gemini" else "OpenAI 视觉")
@@ -2194,7 +2195,7 @@ HTML_UI = r"""<!DOCTYPE html>
               <div class="form-field full">
                 <label>自定义模型列表（逗号分隔，或点右侧自动拉取）</label>
                 <div style="display:flex; gap:8px;">
-                  <input type="text" id="provModels" style="flex:1;" placeholder="gpt-4.1, gpt-4o, whisper-1 或 claude-sonnet-4-20250514" />
+                  <input type="text" id="provModels" style="flex:1;" placeholder="转录可填 gpt-transcribe，笔记请单独配置" />
                   <button type="button" class="btn btn-secondary btn-xs" onclick="fetchRemoteModelsUI()">🔍 自动拉取模型</button>
                 </div>
               </div>

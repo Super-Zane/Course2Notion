@@ -20,7 +20,7 @@ from watchdog.observers import Observer
 
 from config import Settings
 from doc_parser import parse_docx_to_markdown
-from ear_transcriber import transcribe_ear
+from ear_transcriber import transcribe_ear, transcript_cache
 from exporter import build_delivery_package
 from eye_analyzer import analyze_eye
 from icloud_locator import find_notes_docx, locate_icloud_test_files
@@ -111,7 +111,7 @@ def run_pipeline(
     # ------------------------------------------------------------------
     # Stage 1B: FFmpeg audio/video separation & chunking
     # ------------------------------------------------------------------
-    ear_md_path = cache_dir / "01_ear_transcript.md"
+    ear_md_path = transcript_cache(cache_dir, settings.ear_provider)
     eye_md_path = cache_dir / "02_eye_visual.md"
 
     need_ear = force or not (ear_md_path.exists() and ear_md_path.stat().st_size > 100)
