@@ -12,6 +12,7 @@ from config import Settings
 import output_names as names
 import material_archive
 from lesson_review import review
+from quality import audit
 from utils import format_duration_human, now_iso, sanitize_filename, save_json
 
 SECTIONS = (
@@ -113,6 +114,7 @@ def build_delivery_package(
     lesson_name: str, total_duration: float, docx_md_path: Path, ear_md_path: Path,
     eye_md_path: Path, status_data: dict, settings: Settings, tmp_dir: Path,
     keep_tmp: bool = False, skill_id: str | None = None, output_dir: Path | None = None,
+    precision_result: dict | None = None,
 ) -> Path:
     """The optional output_dir is the sequence-prefixed base path from the queue."""
     base = output_dir or settings.output_dir / (datetime.now().strftime("%Y%m%d_") + sanitize_filename(lesson_name))
@@ -122,8 +124,16 @@ def build_delivery_package(
     if not sources and status_data.get("source_docx"):
         sources = [Path(status_data["source_docx"])]
     records = material_archive.receipt(docx_md_path, sources)
-    texts[1],texts[2],checks = review(*texts, settings.diarization_mode, base.parent)
+    if precision_result:
+        texts[1:] = precision_result["tracks"]
+        checks = precision_result["audit"]
+    else:
+        texts[1],texts[2],checks = review(*texts, settings.diarization_mode, base.parent)
+    kind = status_data.get("media_kind") or ("video" if total_duration else "doc_only")
+    report, overview, issues = audit(texts,total_duration,records,checks,kind,
+                                     precision_result["summary"] if precision_result else {})
     def archive(folder):
+        (folder/"自动核验.md").write_text(report,encoding="utf-8")
         material_archive.archive(folder,sources,records,checks,ear_md_path,eye_md_path)
     duration = format_duration_human(total_duration)
     video = Path(str(status_data.get("source_video") or "")).name
@@ -142,12 +152,16 @@ def build_delivery_package(
     request = render_request(selected, lesson_name, stats)
     if records or checks["corrections"]:
         request += "\n\n保留原页码和时间戳。原识别只用于追溯，待核实项不可作为确定答案。"
+    if issues:
+        request += "\n\n自动核验发现疑点，请勿把待核实内容当作答案或据此判断学员掌握程度。\n"
+        request += "\n".join("- "+issue for issue in issues[:12])
+        if len(issues)>12:
+            request += "\n其余疑点见本机自动核验报告。"
     result = publish_file(
         base, f"{title}\n\n{request}\n\n{MATERIALS}\n\n{materials}",
         {**status_data, "lesson_name": lesson_name, "skill_id": selected,
          "completed_at": now_iso(), "stats": stats, "archive_count":len(records),
-         "review_count":sum(r["state"]=="待核实" for r in checks["corrections"])+
-                        sum(len(r["review_pages"]) or int("待核实" in r["status"]) for r in records)},
+         "review_count":len(issues),"quality_summary":overview},
         before_publish=archive,
     )
     if not keep_tmp and tmp_dir.exists():

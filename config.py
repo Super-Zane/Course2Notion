@@ -38,6 +38,8 @@ def _parse_csv(value: str | None, default: List[str]) -> List[str]:
 
 @dataclass
 class Settings:
+    precision_key: str = field(default="", repr=False)
+    review_limit: float = 5.0
     ear_provider: str = "assemblyai"
     eye_provider: str = "gemini_pool"
     default_skill_id: str = ""
@@ -124,7 +126,13 @@ class Settings:
         output_env = os.getenv("OUTPUT_DIR", "").strip()
         output_dir = Path(output_env).expanduser() if output_env else default_output
 
+        try:
+            review_limit = float(os.getenv("C2N_REVIEW_LIMIT_USD","5"))
+        except ValueError:
+            review_limit = 0.0
         return cls(
+            precision_key=os.getenv("C2N_PRECISION_KEY","").strip(),
+            review_limit=review_limit if 0 < review_limit <= 100 else 0,
             ear_provider=os.getenv("EAR_PROVIDER", "assemblyai").strip(),
             eye_provider=os.getenv("EYE_PROVIDER", "gemini_pool").strip(),
             default_skill_id=os.getenv("DEFAULT_SKILL_ID", "").strip(),

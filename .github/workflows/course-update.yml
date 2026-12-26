@@ -1,7 +1,7 @@
-name: Course2Notion 4.9 to 4.10 update files
+name: Course2Notion 4.10 to 5.0 update files
 on:
   push:
-    branches: [feature/history-loading]
+    branches: [feature/c2n5-review]
 permissions:
   contents: read
 jobs:
@@ -21,31 +21,31 @@ jobs:
           python -m pip install -q -r requirements.txt
           python -B -m unittest discover -s tests -v
           sed -n '/^<script>/,/^<\/script>/p' gui_app.py | sed '1d;$d' | node --check
-      - name: Generate data-only update for a verified 4.9.0 arm64 installation
+      - name: Generate data-only update for a verified 4.10.1 arm64 installation
         run: |
           python - <<'PY'
           import plistlib, re, subprocess, zipfile
           from pathlib import Path
-          base="bad9c510929954517d642651b0d36668ff67e317"
+          base="0c194079f6fdf4e17faaa64be9f3fa846bb9433a"
           subprocess.run(["git","diff","--exit-code",base,"HEAD","--","assets","requirements.txt","prompts"],check=True)
           source=Path("build_mac_app.sh").read_text()
           old=subprocess.check_output(["git","show",base+":build_mac_app.sh"]).decode()
           assert source.split("# 2. Bundle")[1].split("# 6. Write")[0]==old.split("# 2. Bundle")[1].split("# 6. Write")[0]
           plist=source[source.index("<?xml"):source.index("</plist>")+8]+"\n"
-          assert plistlib.loads(plist.encode())["CFBundleShortVersionString"]=="4.10.1"
+          assert plistlib.loads(plist.encode())["CFBundleShortVersionString"]=="5.0.0"
           files=re.search(r"for pyfile in (.*?); do",source)[1].split()
           assert sorted(files)==sorted(p.name for p in Path(".").glob("*.py"))
-          with zipfile.ZipFile("C2N-4.9.0-to-4.10.1.zip","x",compression=zipfile.ZIP_DEFLATED) as z:
+          with zipfile.ZipFile("C2N-4.10.1-to-5.0.0.zip","x",compression=zipfile.ZIP_DEFLATED) as z:
               z.writestr("Contents/Info.plist",plist)
               for name in files:
                   z.write(name,"Contents/Resources/app/"+name)
           PY
-          sha256sum C2N-4.9.0-to-4.10.1.zip | tee SHA256SUMS
+          sha256sum C2N-4.10.1-to-5.0.0.zip | tee SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: C2N-4.10-update
+          name: C2N-5.0-update
           path: |
-            C2N-4.9.0-to-4.10.1.zip
+            C2N-4.10.1-to-5.0.0.zip
             SHA256SUMS
           if-no-files-found: error
           retention-days: 7

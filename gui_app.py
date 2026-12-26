@@ -33,9 +33,11 @@ from webview.dom import DOMEventHandler
 from config import Settings, save_user_env
 from doc_parser import parse_materials_to_markdown
 from ear_transcriber import transcribe_ear, transcript_cache
-from exporter import build_delivery_package, render_request
+from exporter import build_delivery_package, render_request, source_labels
 import output_names as outnames
 import delivery_parts
+import page_ocr
+import precision
 import update_checker as updater
 from eye_analyzer import analyze_eye
 from media_processor import load_cached_manifest, process_audio_only, process_media
@@ -646,10 +648,19 @@ class Course2NotionAPI:
         skill_id: str = "",
         diarization_mode: str = "",
         auto_synthesize: bool = False,
+        workflow: str = "standard",
+        align_speakers: bool = False,
     ) -> Dict[str, Any]:
         """Convert each lesson group + its handouts into one ordered queue task."""
         if not self.staged_files:
             return {"ok": False, "error": "请先拖入至少一个视频、音频或讲义文件"}
+
+        if workflow not in ("standard","precision"):
+            return {"ok":False,"error":"未知的转录模式"}
+        if workflow == "precision" and any(f["kind"] in ("audio","video") for f in self.staged_files):
+            missing = precision.validate(self.settings,align_speakers)
+            if missing:
+                return {"ok":False,"error":" · ".join(missing)}
 
         # Defensive: if old snapshots contain flat files without a group, wrap them.
         if not self.staged_groups:
@@ -670,6 +681,8 @@ class Course2NotionAPI:
                 "skill_id": skill_id or self.settings.default_skill_id,
                 "diarization_mode": diarization_mode or self.settings.diarization_mode,
                 "auto_synthesize": bool(auto_synthesize),
+                "workflow": workflow if media else "standard",
+                "align_speakers": bool(media and workflow=="precision" and align_speakers),
                 "status": "pending",
                 "progress": 0,
                 "output_dir": "",
@@ -875,15 +888,25 @@ class Course2NotionAPI:
         skill_id: str = "",
         diarization_mode: str = "",
         auto_synthesize: bool = False,
+        workflow: str = "standard",
+        align_speakers: bool = False,
     ) -> Dict[str, Any]:
         """Enqueue staged files (if any) and start processing the batch queue."""
         self.settings = Settings.load()
-        missing = self.settings.validate_api_keys()
-        if missing:
-            return {
-                "ok": False,
-                "error": "请先在右上角「⚙️ 设置」中填写 API Key：" + ", ".join(missing),
-            }
+        if workflow not in ("standard","precision"):
+            return {"ok":False,"error":"未知的转录模式"}
+
+        def eligible(q):
+            return q["status"]=="pending" or (q["status"]=="error" and q.get("workflow","standard")==workflow)
+
+        modes = [(q.get("workflow","standard"),q.get("align_speakers",False))
+                 for q in self.queue if eligible(q) and q.get("media_kind")!="doc_only"]
+        if any(f["kind"] in ("audio","video") for f in self.staged_files):
+            modes.append((workflow,align_speakers))
+        for mode,align in modes:
+            missing = precision.validate(self.settings,align) if mode=="precision" else self.settings.validate_api_keys()
+            if missing:
+                return {"ok":False,"error":"请检查设置 · "+"、".join(missing)}
 
         if self.staged_files:
             enq = self.enqueue_staged(
@@ -891,17 +914,17 @@ class Course2NotionAPI:
                 keep_tmp=keep_tmp,
                 skill_id=skill_id,
                 diarization_mode=diarization_mode,
-                auto_synthesize=auto_synthesize,
+                auto_synthesize=auto_synthesize, workflow=workflow, align_speakers=align_speakers,
             )
             if not enq.get("ok"):
                 return enq
 
         with self._lock:
-            has_pending = any(q["status"] in ("pending", "error") for q in self.queue)
+            has_pending = any(eligible(q) for q in self.queue)
             if not has_pending:
                 return {"ok": False, "error": "队列中没有待处理的任务"}
             for q in self.queue:
-                if q["status"] == "error":
+                if q["status"] == "error" and eligible(q):
                     q["status"] = "pending"
                     q["error"] = ""
             if self._queue_running:
@@ -1030,7 +1053,13 @@ class Course2NotionAPI:
             # Unique work dir per queued task/sequence: two lessons with the same
             # video stem must never share partial cache or overwrite each other.
             default_work_root = self.settings.work_dir / f"{int(task.get('sequence') or 0):02d}_{safe_stem}"
-            work_root = self._resolve_work_root(default_work_root, safe_stem, primary_media, docs)
+            is_precision = task.get("workflow")=="precision" and primary_media is not None
+            if is_precision:
+                identity = page_ocr.checksum(primary_media)
+                suffix = "-"+task_id if force else ""
+                work_root = self.settings.work_dir / ".precision" / precision.REVISION / (identity+suffix)
+            else:
+                work_root = self._resolve_work_root(default_work_root, safe_stem, primary_media, docs)
             tmp_dir = work_root / "tmp"
             cache_dir = work_root / "cache"
             status_path = work_root / "status.json"
@@ -1040,7 +1069,11 @@ class Course2NotionAPI:
             self._update_queue_item(task_id, output_dir=str(out_dir))
 
             status = {} if force else load_json(status_path)
-            status.setdefault("lesson_name", lesson_name)
+            status["lesson_name"] = lesson_name
+            status["workflow"] = "precision" if is_precision else "standard"
+            status["media_kind"] = media_kind
+            if is_precision:
+                status["source_video"] = str(primary_media)
             status.setdefault("source_video", str(primary_media) if primary_media else None)
             status["source_docs"] = [str(d) for d in docs]
             status.pop("source_docx",None)
@@ -1061,122 +1094,140 @@ class Course2NotionAPI:
             self._set_stage("doc", "done")
             wait_if_paused()
 
-            # Stage 1B: FFmpeg Media
-            ear_md_path = transcript_cache(cache_dir, self.settings.ear_provider)
-            eye_md_path = cache_dir / "02_eye_visual.md"
-            artifacts = None
-            total_duration = 0.0
+            prepared = None
+            if is_precision:
+                self._set_stage("media","done")
+                self._set_stage("cloud","running")
 
-            self._set_stage("media", "running")
-            if media_kind == "doc_only" or primary_media is None:
-                self._log("ℹ️ 纯文档模式，跳过音视频处理")
-                self._set_stage("media", "done")
-            elif media_kind == "audio":
-                self._set_job(progress=28, headline=f"[{lesson_name}] 阶段 2/4：规范化音轨...")
-                self._update_queue_item(task_id, progress=28)
-                artifacts = process_audio_only(primary_media, tmp_dir, force=force)
-                total_duration = artifacts.total_duration
-                self._log(f"✅ 音频处理完成（{format_duration_human(total_duration)}）")
-                self._set_stage("media", "done")
+                def progress(ratio, message):
+                    value = int(15+76*ratio)
+                    self._set_job(progress=value,headline=f"[{lesson_name}] 精校 · {message}")
+                    self._update_queue_item(task_id,progress=value)
+
+                prepared = precision.run(primary_media,media_kind,source_labels(doc_text) if docs else "",
+                                         self.settings,work_root,identity,task.get("align_speakers",False),progress)
+                total_duration = prepared["duration"]
+                ear_md_path,eye_md_path = prepared["paths"]
+                status["total_duration"] = total_duration
+                save_json(status_path,status)
+                self._set_stage("cloud","done")
             else:
-                mode_tag = "智能场景抽帧" if self.settings.scene_detect else f"固定 {self.settings.eye_fps}fps"
-                self._set_job(progress=28, headline=f"[{lesson_name}] 阶段 2/4：FFmpeg 音画分离 ({mode_tag})...")
-                self._update_queue_item(task_id, progress=28)
-                need_ear = force or not (ear_md_path.exists() and ear_md_path.stat().st_size > 100)
-                need_eye = force or not (eye_md_path.exists() and eye_md_path.stat().st_size > 100)
-                artifacts = None if force else load_cached_manifest(tmp_dir)
-                if artifacts is None and (need_ear or need_eye):
-                    artifacts = process_media(primary_media, tmp_dir, self.settings, force=force)
-                total_duration = (
-                    artifacts.total_duration
-                    if artifacts is not None
-                    else float(status.get("total_duration") or 0.0)
-                )
-                self._log(f"✅ 音画预处理完成（{format_duration_human(total_duration)}）")
-                self._set_stage("media", "done")
+                # Stage 1B: FFmpeg Media
+                ear_md_path = transcript_cache(cache_dir, self.settings.ear_provider)
+                eye_md_path = cache_dir / "02_eye_visual.md"
+                artifacts = None
+                total_duration = 0.0
 
-            status["total_duration"] = total_duration
-            save_json(status_path, status)
-            wait_if_paused()
+                self._set_stage("media", "running")
+                if media_kind == "doc_only" or primary_media is None:
+                    self._log("ℹ️ 纯文档模式，跳过音视频处理")
+                    self._set_stage("media", "done")
+                elif media_kind == "audio":
+                    self._set_job(progress=28, headline=f"[{lesson_name}] 阶段 2/4：规范化音轨...")
+                    self._update_queue_item(task_id, progress=28)
+                    artifacts = process_audio_only(primary_media, tmp_dir, force=force)
+                    total_duration = artifacts.total_duration
+                    self._log(f"✅ 音频处理完成（{format_duration_human(total_duration)}）")
+                    self._set_stage("media", "done")
+                else:
+                    mode_tag = "智能场景抽帧" if self.settings.scene_detect else f"固定 {self.settings.eye_fps}fps"
+                    self._set_job(progress=28, headline=f"[{lesson_name}] 阶段 2/4：FFmpeg 音画分离 ({mode_tag})...")
+                    self._update_queue_item(task_id, progress=28)
+                    need_ear = force or not (ear_md_path.exists() and ear_md_path.stat().st_size > 100)
+                    need_eye = force or not (eye_md_path.exists() and eye_md_path.stat().st_size > 100)
+                    artifacts = None if force else load_cached_manifest(tmp_dir)
+                    if artifacts is None and (need_ear or need_eye):
+                        artifacts = process_media(primary_media, tmp_dir, self.settings, force=force)
+                    total_duration = (
+                        artifacts.total_duration
+                        if artifacts is not None
+                        else float(status.get("total_duration") or 0.0)
+                    )
+                    self._log(f"✅ 音画预处理完成（{format_duration_human(total_duration)}）")
+                    self._set_stage("media", "done")
 
-            # Stage 2: Cloud Recognition
-            self._set_stage("cloud", "running")
-            if media_kind == "doc_only" or primary_media is None:
-                ear_md_path.write_text("# 课堂录音逐字稿\n\n> 纯文档模式，本次没有音频。\n", encoding="utf-8")
-                eye_md_path.write_text("# 课堂画面板书\n\n> 纯文档模式，本次没有视频画面。\n", encoding="utf-8")
-                self._set_stage("cloud", "done")
-            elif media_kind == "audio":
-                self._set_job(progress=58, headline=f"[{lesson_name}] 阶段 3/4：专职耳朵 ({self.settings.ear_provider}) 听写中...")
-                self._update_queue_item(task_id, progress=58)
-                ear_meta = transcribe_ear(
-                    audio_path=artifacts.audio_path,
-                    total_duration=total_duration,
-                    output_md_path=ear_md_path,
-                    settings=self.settings,
-                    force=force,
-                )
-                self._log(f"✅ 专职耳朵完成（{ear_meta.get('char_count', 0):,} 字）")
-                eye_md_path.write_text("# 课堂画面板书\n\n> 纯音频模式，本次没有视频画面。\n", encoding="utf-8")
-                self._set_stage("cloud", "done")
-            else:
-                self._set_job(progress=52, headline=f"[{lesson_name}] 阶段 3/4：双轨并发云端识别中（耳朵 + 眼睛）...")
-                self._update_queue_item(task_id, progress=52)
+                status["total_duration"] = total_duration
+                save_json(status_path, status)
+                wait_if_paused()
 
-                def _ear():
-                    res = transcribe_ear(
-                        audio_path=artifacts.audio_path if artifacts else (tmp_dir / "audio.mp3"),
+                # Stage 2: Cloud Recognition
+                self._set_stage("cloud", "running")
+                if media_kind == "doc_only" or primary_media is None:
+                    ear_md_path.write_text("# 课堂录音逐字稿\n\n> 纯文档模式，本次没有音频。\n", encoding="utf-8")
+                    eye_md_path.write_text("# 课堂画面板书\n\n> 纯文档模式，本次没有视频画面。\n", encoding="utf-8")
+                    self._set_stage("cloud", "done")
+                elif media_kind == "audio":
+                    self._set_job(progress=58, headline=f"[{lesson_name}] 阶段 3/4：专职耳朵 ({self.settings.ear_provider}) 听写中...")
+                    self._update_queue_item(task_id, progress=58)
+                    ear_meta = transcribe_ear(
+                        audio_path=artifacts.audio_path,
                         total_duration=total_duration,
                         output_md_path=ear_md_path,
                         settings=self.settings,
                         force=force,
                     )
-                    wait_if_paused()
-                    self._log(f"✅ 专职耳朵完成（{res.get('char_count', 0):,} 字）")
-                    self._set_job(progress=72)
-                    self._update_queue_item(task_id, progress=72)
-                    return res
+                    self._log(f"✅ 专职耳朵完成（{ear_meta.get('char_count', 0):,} 字）")
+                    eye_md_path.write_text("# 课堂画面板书\n\n> 纯音频模式，本次没有视频画面。\n", encoding="utf-8")
+                    self._set_stage("cloud", "done")
+                else:
+                    self._set_job(progress=52, headline=f"[{lesson_name}] 阶段 3/4：双轨并发云端识别中（耳朵 + 眼睛）...")
+                    self._update_queue_item(task_id, progress=52)
 
-                def _eye():
-                    res = analyze_eye(
-                        chunks=artifacts.eye_chunks if artifacts else [],
-                        total_duration=total_duration,
-                        cache_dir=cache_dir,
-                        output_md_path=eye_md_path,
-                        settings=self.settings,
-                        force=force,
-                    )
-                    wait_if_paused()
-                    self._log(f"✅ 专职眼睛完成（{res.get('char_count', 0):,} 字）")
-                    self._set_job(progress=88)
-                    self._update_queue_item(task_id, progress=88)
-                    return res
-
-                ear_err = eye_err = None
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fe, fv = pool.submit(_ear), pool.submit(_eye)
-                    try:
-                        fe.result()
-                    except Exception as exc:
-                        ear_err = exc
-                        if not isinstance(exc, TaskCancelled):
-                            self._log(f"❌ 耳朵轨道失败: {exc}")
-                    try:
-                        fv.result()
-                    except Exception as exc:
-                        eye_err = exc
-                        if not isinstance(exc, TaskCancelled):
-                            self._log(f"❌ 眼睛轨道失败: {exc}")
-
-                if isinstance(ear_err, TaskCancelled) or isinstance(eye_err, TaskCancelled):
-                    raise TaskCancelled("任务已取消")
-                if ear_err or eye_err:
-                    raise RuntimeError(
-                        " | ".join(
-                            ([f"耳朵: {ear_err}"] if ear_err else [])
-                            + ([f"眼睛: {eye_err}"] if eye_err else [])
+                    def _ear():
+                        res = transcribe_ear(
+                            audio_path=artifacts.audio_path if artifacts else (tmp_dir / "audio.mp3"),
+                            total_duration=total_duration,
+                            output_md_path=ear_md_path,
+                            settings=self.settings,
+                            force=force,
                         )
-                    )
-                self._set_stage("cloud", "done")
+                        wait_if_paused()
+                        self._log(f"✅ 专职耳朵完成（{res.get('char_count', 0):,} 字）")
+                        self._set_job(progress=72)
+                        self._update_queue_item(task_id, progress=72)
+                        return res
+
+                    def _eye():
+                        res = analyze_eye(
+                            chunks=artifacts.eye_chunks if artifacts else [],
+                            total_duration=total_duration,
+                            cache_dir=cache_dir,
+                            output_md_path=eye_md_path,
+                            settings=self.settings,
+                            force=force,
+                        )
+                        wait_if_paused()
+                        self._log(f"✅ 专职眼睛完成（{res.get('char_count', 0):,} 字）")
+                        self._set_job(progress=88)
+                        self._update_queue_item(task_id, progress=88)
+                        return res
+
+                    ear_err = eye_err = None
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fe, fv = pool.submit(_ear), pool.submit(_eye)
+                        try:
+                            fe.result()
+                        except Exception as exc:
+                            ear_err = exc
+                            if not isinstance(exc, TaskCancelled):
+                                self._log(f"❌ 耳朵轨道失败: {exc}")
+                        try:
+                            fv.result()
+                        except Exception as exc:
+                            eye_err = exc
+                            if not isinstance(exc, TaskCancelled):
+                                self._log(f"❌ 眼睛轨道失败: {exc}")
+
+                    if isinstance(ear_err, TaskCancelled) or isinstance(eye_err, TaskCancelled):
+                        raise TaskCancelled("任务已取消")
+                    if ear_err or eye_err:
+                        raise RuntimeError(
+                            " | ".join(
+                                ([f"耳朵: {ear_err}"] if ear_err else [])
+                                + ([f"眼睛: {eye_err}"] if eye_err else [])
+                            )
+                        )
+                    self._set_stage("cloud", "done")
 
             # Stage 3: Export
             wait_if_paused()
@@ -1194,6 +1245,7 @@ class Course2NotionAPI:
                 keep_tmp=keep_tmp,
                 skill_id=task.get("skill_id") or self.settings.default_skill_id,
                 output_dir=out_dir,
+                **({"precision_result":prepared} if prepared else {}),
             )
             # Optional: auto-synthesize final Notion note when user enabled it with a Skill
             chosen_skill = task.get("skill_id") or ""
@@ -1219,7 +1271,7 @@ class Course2NotionAPI:
             self._set_stage("export", "done")
             deliverables = self._scan_deliverables(out_dir)
             pending = outnames.load_output_status(out_dir).get("review_count", 0)
-            result_text = f"有 {pending} 项待核实，请看原件清单" if pending else "可以发给 AI 了"
+            result_text = f"有 {pending} 项待核实，点击「自动核验」查看重点" if pending else "可以发给 AI 了"
             self._update_queue_item(task_id, status="done", progress=100, output_dir=str(out_dir))
             self._set_job(
                 status="done",
@@ -1575,6 +1627,8 @@ class Course2NotionAPI:
                     "archive": str(outnames.status_path(d).parent / "原件") if st.get("archive_count") else "",
                     "receipt": str(outnames.status_path(d).parent / "原件清单.md") if "archive_count" in st else "",
                     "review_count": st.get("review_count",0),
+                    "audit": str(outnames.status_path(d).parent / "自动核验.md") if st.get("quality_summary") else "",
+                    "summary": st.get("quality_summary",""),
                     "seconds": stats.get("duration_seconds", 0),
                     "notes": [
                         {"name": n.name, "path": str(n)}
@@ -1719,7 +1773,8 @@ class Course2NotionAPI:
             "eye_fps": str(self.settings.eye_fps),
             "chunk_minutes": str(self.settings.chunk_minutes),
             "max_merged_chars": str(self.settings.max_merged_chars),
-            "openai_api_key": self.settings.openai_api_key,
+            "precision_ready": bool(precision.credentials(self.settings)),
+            "review_limit": self.settings.review_limit,
             "openai_base_url": self.settings.openai_base_url,
             "openai_model": self.settings.openai_model,
             "deepseek_api_key": self.settings.deepseek_api_key,
@@ -1761,6 +1816,19 @@ class Course2NotionAPI:
                 "NOTION_PARENT_PAGE_ID": str(form.get("notion_parent_page_id", "")).strip(),
                 "OUTPUT_DIR": str(form.get("output_dir", "")).strip(),
             }
+            updates = {k:v for k,v in updates.items() if k.lower() in form}
+            key = str(form.get("precision_key","")).strip()
+            if form.get("clear_precision_key"):
+                updates["C2N_PRECISION_KEY"] = ""
+            elif key:
+                if not re.fullmatch(r"[A-Za-z0-9_.-]+",key):
+                    return {"ok":False,"error":"请检查精校密钥格式"}
+                updates["C2N_PRECISION_KEY"] = key
+            if "review_limit" in form:
+                limit = float(form["review_limit"] or 0)
+                if not 0 < limit <= 100:
+                    return {"ok":False,"error":"单课预算请填大于 0 且不超过 100 的美元金额"}
+                updates["C2N_REVIEW_LIMIT_USD"] = str(limit)
             saved_path = save_user_env(updates)
             self.settings = Settings.load()
             return {"ok": True, "env_path": str(saved_path), "missing_keys": self.settings.validate_api_keys()}
@@ -1843,6 +1911,13 @@ HTML_UI = r"""<!DOCTYPE html>
   .format-pills { display: flex; justify-content: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
   .pill { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: white; border: 1px solid var(--border); color: var(--muted); }
 
+  .workflow {display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;font-size:13px;margin-top:12px}
+  .workflow label {display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-weight:600}
+  .workflow input {accent-color:#4f46e5;margin:0}
+  .workflow div {color:var(--muted);font-size:12px;line-height:1.65}
+  .audit-link {cursor:pointer;display:block;border:0;background:transparent;color:#14704c;padding:2px 0;font-size:12px;text-align:left}
+  .audit-link.flagged {color:#965400}
+  .audit-link:hover {text-decoration:underline}
   .quick-bar { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; gap: 8px; flex-wrap: wrap; }
   .btn {
     border: none; border-radius: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600;
@@ -1998,7 +2073,7 @@ HTML_UI = r"""<!DOCTYPE html>
   .library-head {justify-content:space-between;padding:18px 20px 10px;flex-wrap:wrap;gap:10px}
   .library-title {font-size:18px;font-weight:700;gap:12px}
   #totals,.library-tools label,.library-tip,.lesson-meta,.part-caption {font-size:12px;color:#59677c;font-weight:450;line-height:1.45}
-  .library-tools input,.library-tools select,.part-picker select {font:inherit;color:#334155;background:white;border:1px solid #dbe1eb;border-radius:8px;padding:0 9px;height:31px}
+  .library-tools input,.library-tools select {font:inherit;color:#334155;background:white;border:1px solid #dbe1eb;border-radius:8px;padding:0 9px;height:31px}
   .library-tools input {font-size:12px;width:140px;user-select:text}
   .library-tools label {display:flex;align-items:center;gap:6px}
   .library-tools .btn {height:31px}
@@ -2006,19 +2081,19 @@ HTML_UI = r"""<!DOCTYPE html>
   .library button:focus-visible,.library select:focus-visible,.library input:focus-visible {outline:3px solid #a5b4fc;outline-offset:2px}
   .lesson {border-top:1px solid #e6eaf1}
   .lesson:hover {background:#fafbff}
-  .lesson-row,.library-cols {display:grid;grid-template-columns:minmax(190px,1fr) 182px 300px;gap:14px;align-items:center;padding:14px 20px}
+  .lesson-row,.library-cols {display:grid;grid-template-columns:minmax(190px,1fr) 190px 300px;gap:14px;align-items:center;padding:14px 20px}
   .library-cols {background:#f6f8fc;color:#58657a;font-size:12px;font-weight:600;padding-block:8px;border-top:1px solid #e6eaf1}
   .lesson-info {display:flex;align-items:center;gap:12px;min-width:0}
   .lesson-doc {color:#5148ce;background:#eeedff;border-radius:10px;flex:none;width:36px;height:42px;display:grid;place-items:center}
   .lesson-heading {font-size:14.5px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:650}
   .lesson-meta,.part-caption {margin-top:4px;font-variant-numeric:tabular-nums}
   .part-caption {font-size:11.5px}
-  .part-picker {gap:4px;min-height:27px}
-  .part-button {position:relative;cursor:pointer;border-radius:7px;border:1px solid #dce1eb;background:#fff;min-width:28px;min-height:28px;color:#475569;font:600 12px -apple-system,sans-serif}
+  .part-picker {gap:4px;min-height:27px;flex-wrap:wrap;max-width:190px}
+  .part-button {padding:0 4px;position:relative;cursor:pointer;border-radius:7px;border:1px solid #dce1eb;background:#fff;min-width:28px;min-height:28px;color:#475569;font:600 12px -apple-system,sans-serif}
   .part-button:hover {border-color:var(--primary)}
   .part-button.copied {border-color:#b9e7d9;background:#e7f8f2;color:#067354}
   .part-button[aria-pressed=true] {color:var(--primary);border-color:#7065e9;background:#ecebff;box-shadow:0 0 0 1px #7065e9 inset}
-  .part-picker select {font-size:12px;max-width:100%}
+  .part-button.copied::after {content:"";position:absolute;right:2px;top:2px;width:4px;height:4px;background:#098967;border-radius:50%}
   .single-badge {display:inline-flex;align-items:center;height:26px;padding:0 10px;font-size:12px;background:#e8f6f1;color:#086552;border-radius:8px}
   .lesson-actions {gap:6px;justify-content:space-between}
   .lesson-actions .btn,.extra-actions .btn {font-size:12px;height:32px;justify-content:center;padding:0 10px;white-space:nowrap}
@@ -2034,14 +2109,16 @@ HTML_UI = r"""<!DOCTYPE html>
   #deliverGrid .md-card {flex-direction:row;align-items:center;justify-content:space-between}
   @media(max-width:960px) {
     .brand p {display:none}
-    .lesson-row,.library-cols {grid-template-columns:minmax(155px,1fr) 164px 286px;padding-inline:14px;gap:10px}
+    .lesson-row,.library-cols {grid-template-columns:minmax(155px,1fr) 172px 286px;padding-inline:14px;gap:10px}
+    .part-picker {max-width:172px}
+    .part-button {min-width:25px;padding:0 3px}
     .lesson-doc {display:none}
     .lesson-meta {font-size:11px}
     .lesson-actions .btn {padding-inline:8px}
   }
   @media(max-width:760px) {
     .library-cols {display:none}
-    .lesson-row {grid-template-columns:1fr auto}
+    .lesson-row {grid-template-columns:minmax(0,1fr) 172px}
     .lesson-actions {grid-column:1/-1;justify-content:flex-start}
   }
 </style>
@@ -2090,6 +2167,17 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      <div class="workflow" role="group" aria-label="转录模式">
+        <label><input type="radio" name="workflow" value="standard" checked onchange="updateMode()">常规转录</label>
+        <label><input type="radio" name="workflow" id="usePrecision" value="precision" onchange="updateMode()">OpenAI 中德精校</label>
+        <div id="standardHint">沿用当前语音和画面服务 · 仅讲义时本机解析</div>
+        <div id="precisionHint" hidden>
+          向 OpenAI 发送音频片段、抽帧与讲义节选，按 API 用量计费。仅讲义时本机解析。
+          <button class="btn btn-secondary btn-xs" id="budgetHint" onclick="switchTab('settings')">设置密钥与预算</button><br>
+          <label><input type="checkbox" id="alignSpeakers">另发音轨到 AssemblyAI 对齐说话人（独立计费）</label>
+          不勾选时按片段标时间，不猜师生身份。
+        </div>
+      </div>
       <div class="quick-bar">
         <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
           <button class="btn btn-secondary" onclick="pickFiles()">＋ 添加文件</button>
@@ -2276,7 +2364,18 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <div class="form-grid">
-        <div class="form-section-title">1. 角色自由分配（自由选择任意服务商作为耳朵 / 眼睛）</div>
+        <div class="form-section-title">OpenAI 中德精校 · 仅选择精校时调用</div>
+        <div class="form-field">
+          <label for="reviewKey">OpenAI 专用 API Key</label>
+          <input id="reviewKey" type="password" autocomplete="off" placeholder="留空保留现有密钥">
+          <label><input id="clearReviewKey" type="checkbox" style="width:auto"> 清除专用密钥</label>
+        </div>
+        <div class="form-field">
+          <label for="reviewLimit">每课预估费用上限（美元）</label>
+          <input id="reviewLimit" type="number" min="0.01" max="100" step="0.01" value="5">
+          <div style="font-size:12px;color:var(--muted)">预计超出会暂停并保存进度，实际费用以平台账单为准。可复用官方 OpenAI 地址的现有密钥。</div>
+        </div>
+        <div class="form-section-title">1. 常规转录 · 语音和画面服务</div>
         <div class="form-field full">
           <label>🎧 专职耳朵（语音听写 ASR — 可选内置或下方添加的任意 OpenAI 兼容服务商）</label>
           <select id="setEarProvider"></select>
@@ -2671,6 +2770,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <div style="display:flex; flex-direction:column; gap:6px; flex:1; min-width:0;">
           <div class="file-left">
             <span class="kind-tag ${cls}">${label}${(q.status === 'running' || q.status === 'paused') ? ' ' + q.progress + '%' : ''}</span>
+            <span class="kind-tag q-pending">${q.media_kind==='doc_only'?'本机讲义':q.workflow==='precision'?(q.align_speakers?'OpenAI + 对齐':'OpenAI 精校'):'常规'}</span>
             ${q.sequence ? `<span class="kind-tag q-pending" title="队列顺序号，同时用于输出文件名前缀">#${String(q.sequence).padStart(2, '0')}</span>` : ''}
             <span class="file-name">${esc(q.title)}</span>
             <span class="file-meta">${q.doc_paths.length ? '+ ' + q.doc_paths.length + ' 份讲义' : ''}</span>
@@ -2770,7 +2870,9 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById('chkKeepTmp').checked,
       skillVal,
       document.getElementById('workSceneMode').value || 'course',
-      autoSyn
+      autoSyn,
+      document.getElementById('usePrecision').checked ? 'precision' : 'standard',
+      document.getElementById('alignSpeakers').checked
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged(res.groups || []);
@@ -2819,7 +2921,9 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById('chkKeepTmp').checked,
       skillVal,
       document.getElementById('workSceneMode').value || 'course',
-      autoSyn
+      autoSyn,
+      document.getElementById('usePrecision').checked ? 'precision' : 'standard',
+      document.getElementById('alignSpeakers').checked
     );
     if (!res.ok) return showToast('❌ ' + res.error);
     renderStaged(await window.pywebview.api.get_staged_groups());
@@ -2926,10 +3030,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const e=courses[i], p=rowProgress(e), sizes=e.plan.sizes, total=sizes.length;
     const items = document.getElementById('segments-'+i);
     let html='<span class="single-badge">整份发送</span>';
-    if (total>5) {
-      html='<select aria-label="选择发送份数" onchange="choose('+i+',this.value)">'+sizes.map((_,k)=>
-        `<option value="${k}" ${p.index===k?'selected':''}>第 ${k+1} / ${total} 份 ${p.copied.has(k)?'✓':''}</option>`).join('')+'</select>';
-    } else if(total>1) {
+    if (total>1) {
       html=sizes.map((size,k)=>`<button class="part-button ${p.copied.has(k)?'copied':''}" aria-pressed="${k===p.index}" aria-label="第 ${k+1} 份，${nfmt(size)} 字${p.copied.has(k)?'，已复制':''}" title="第 ${k+1} 份 · ${nfmt(size)} 字" onclick="choose(${i},${k})">${k+1}</button>`).join('');
     }
     items.innerHTML='<div class="part-picker">'+html+'</div><div class="part-caption" aria-live="polite">'+
@@ -3020,7 +3121,8 @@ HTML_UI = r"""<!DOCTYPE html>
       const legacy=e.plan?'':e.deliverables.map((d,j)=>`<div class="md-card"><span>${esc(d.rel)}</span><div class="md-actions"><button class="btn btn-xs btn-secondary" onclick="previewFile(courses[${i}].deliverables[${j}].path)">预览</button><button class="btn btn-xs btn-secondary" onclick="copyFile(courses[${i}].deliverables[${j}].path)">复制</button><button class="btn btn-xs btn-secondary" onclick="openFile(courses[${i}].deliverables[${j}].path)">打开</button><button class="btn btn-xs btn-secondary" onclick="syncNotion(courses[${i}].deliverables[${j}].path,courses[${i}].name)">同步 Notion</button></div></div>`).join('');
       return `<article id="lesson-${i}" class="lesson">
         <div class="lesson-row">
-          <div class="lesson-info">${docIcon}<div style="min-width:0"><div class="lesson-heading" title="${escapeAttr(e.name)}">${esc(e.name)}</div><div class="lesson-meta">${esc(meta)}</div></div></div>
+          <div class="lesson-info">${docIcon}<div style="min-width:0"><div class="lesson-heading" title="${escapeAttr(e.name)}">${esc(e.name)}</div><div class="lesson-meta">${esc(meta)}</div>
+          ${e.audit?`<button class="audit-link ${e.review_count?'flagged':''}" title="${escapeAttr(e.summary)}" onclick="previewFile(courses[${i}].audit)">自动核验 · ${e.review_count?Number(e.review_count)+' 项待核实':'未发现异常'} ›</button>`:''}</div></div>
           <div id="segments-${i}">${e.plan?'':'旧版目录'}</div>
           <div class="lesson-actions">
           ${e.plan?`<button id="send-${i}" class="btn btn-primary" onclick="deliveryAction(${i},'copy')">复制</button>
@@ -3034,7 +3136,7 @@ HTML_UI = r"""<!DOCTYPE html>
             <button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].path)">定位合并稿</button>
             <button class="btn btn-secondary" onclick="openFile(courses[${i}].path)">打开合并稿</button>
             ${e.archive?`<button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].archive)">老师原件</button>`:''}
-            ${e.receipt?`<button class="btn btn-secondary" onclick="previewFile(courses[${i}].receipt)">原件清单${e.review_count?' · 待核实 '+Number(e.review_count):''}</button>`:''}
+            ${e.receipt?`<button class="btn btn-secondary" onclick="previewFile(courses[${i}].receipt)">原件清单${!e.audit && e.review_count?' · 待核实 '+Number(e.review_count):''}</button>`:''}
             <button class="btn btn-secondary" onclick="copyFile(courses[${i}].path)">复制全文</button>
             <button class="btn btn-secondary" onclick="progressByKey.delete(courses[${i}].plan.key);paintParts(${i})">重置复制进度</button>
           </div>`:legacy}
@@ -3351,11 +3453,27 @@ HTML_UI = r"""<!DOCTYPE html>
     eyeEl.value = curEye;
   }
 
+  function updateMode() {
+    const active=document.getElementById('usePrecision').checked;
+    document.getElementById('standardHint').hidden=active;
+    document.getElementById('precisionHint').hidden=!active;
+    document.getElementById('workSceneMode').disabled=active;
+    if(!active) document.getElementById('alignSpeakers').checked=false;
+  }
+  function showBudget(s) {
+    document.getElementById('budgetHint').textContent = s.precision_ready ? '每课约 $'+s.review_limit+' 上限 · 设置' : '未配置 · 去设置';
+    document.getElementById('reviewKey').placeholder = s.precision_ready ? '密钥可用，留空不变' : '填写 OpenAI API Key';
+    document.getElementById('reviewKey').value = '';
+    document.getElementById('clearReviewKey').checked = false;
+    document.getElementById('reviewLimit').value = s.review_limit;
+  }
+
   async function loadSettings() {
     const [s, provs] = await Promise.all([
       window.pywebview.api.get_settings(),
       window.pywebview.api.get_providers(),
     ]);
+    showBudget(s);
     renderProvidersList(provs);
     await refreshRoleSelectors(s.ear_provider || 'assemblyai', s.eye_provider || 'gemini_pool');
     document.getElementById('setAaiModels').value = s.assemblyai_speech_models || '';
@@ -3391,6 +3509,9 @@ HTML_UI = r"""<!DOCTYPE html>
 
   async function saveSettings() {
     const res = await window.pywebview.api.save_settings({
+      precision_key: document.getElementById('reviewKey').value,
+      clear_precision_key: document.getElementById('clearReviewKey').checked,
+      review_limit: document.getElementById('reviewLimit').value,
       ear_provider: document.getElementById('setEarProvider').value,
       eye_provider: document.getElementById('setEyeProvider').value,
       assemblyai_speech_models: document.getElementById('setAaiModels').value,
@@ -3409,6 +3530,7 @@ HTML_UI = r"""<!DOCTYPE html>
       notion_parent_page_id: document.getElementById('setNotionParent').value,
       output_dir: document.getElementById('setOutputDir').value,
     });
+    if(res.ok) showBudget(await window.pywebview.api.get_settings());
     showToast(res.ok ? '✅ 设置已安全保存！' : ('❌ 保存失败：' + res.error));
   }
 
@@ -3427,9 +3549,8 @@ HTML_UI = r"""<!DOCTYPE html>
     if (s.diarization_mode) {
       document.getElementById('workSceneMode').value = s.diarization_mode;
     }
-    if (s.missing_keys && s.missing_keys.length) {
-      showToast('👋 欢迎使用！请先点右上角「⚙️ 设置」填写免费 API Key');
-    }
+    showBudget(s);
+    updateMode();
   });
 
   window.__onNativeFilesDropped = function(groups, added) {
