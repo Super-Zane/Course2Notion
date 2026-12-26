@@ -18,7 +18,7 @@ import httpx
 GITHUB_REPO = "Super-Zane/Course2Notion"
 GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-FALLBACK_VERSION = "4.7.1"
+FALLBACK_VERSION = "4.8.0"
 
 
 def current_version() -> str:

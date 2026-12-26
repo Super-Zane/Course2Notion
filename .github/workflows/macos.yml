@@ -1,0 +1,57 @@
+name: Course2Notion macOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, feature/one-file-per-lesson]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 18
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Verify pinned arm64 runtime from our previous release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o runtime.dmg https://github.com/Super-Zane/Course2Notion/releases/download/v4.7.1/Course2Notion-v4.7.1-arm64.dmg
+          echo '7e3a60c7f6ecf4777dc89131048bb820fb884e1b7eda84b62a91073452f98a73  runtime.dmg' | shasum -a 256 -c -
+          mkdir base
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/base" runtime.dmg
+          res="$RUNNER_TEMP/base/Course2Notion.app/Contents/Resources"
+          cmp "$res/app/requirements.txt" "$GITHUB_WORKSPACE/requirements.txt"
+          echo "C2N_BASE_RESOURCES=$res" >> "$GITHUB_ENV"
+          echo "$res/bin" >> "$GITHUB_PATH"
+          echo "PYTHONPATH=$res/app/.venv/lib/python3.13/site-packages" >> "$GITHUB_ENV"
+      - name: Run tests with the packaged dependencies
+        run: |
+          python -B -m unittest discover -s tests -v
+          sed -n '/^<script>/,/^<\/script>/p' gui_app.py | sed '1d;$d' | node --check
+      - name: Build and verify app and disk image
+        run: |
+          zsh build_mac_app.sh "$RUNNER_TEMP/dist" --dmg
+          cd "$RUNNER_TEMP/dist"
+          codesign --verify --strict --verbose Course2Notion.app
+          hdiutil verify *.dmg
+          shasum -a 256 *.dmg > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Course2Notion-macOS-arm64
+          path: |
+            ${{ runner.temp }}/dist/*.dmg
+            ${{ runner.temp }}/dist/SHA256SUMS
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error

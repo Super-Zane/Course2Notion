@@ -116,6 +116,8 @@ def _call_openai_compat(
     choices = data.get("choices") or []
     if not choices:
         raise RuntimeError(f"{model} 未返回任何 choices")
+    if choices[0].get("finish_reason") in ("length", "content_filter"):
+        raise RuntimeError(f"{model} 输出不完整，未保存为最终笔记")
     content = (choices[0].get("message", {}).get("content") or "").strip()
     if not content:
         raise RuntimeError(f"{model} 返回空文本")
@@ -174,7 +176,11 @@ def synthesize_note_single(
         raise FileNotFoundError(f"未找到全部合并版: {merged_file}")
 
     prompt_text = ""
-    if skill_id:
+    if out_dir.is_file():
+        from exporter import render_request
+        info = outnames.load_output_status(out_dir)
+        prompt_text = render_request(skill_id or info.get("skill_id"), info.get("lesson_name") or out_dir.stem, info.get("stats", {}))
+    elif skill_id:
         from skills import get_skill_by_id
 
         sk = get_skill_by_id(skill_id)
@@ -189,6 +195,12 @@ def synthesize_note_single(
             else "请将以下课堂材料整理为结构化 Notion 复习笔记。"
         )
     merged_text = merged_file.read_text(encoding="utf-8")
+
+    if out_dir.is_file():
+        from exporter import MATERIALS
+        before, sep, after = merged_text.partition(MATERIALS)
+        if sep:
+            merged_text = f"课程名称 {out_dir.stem}\n{after}"
 
     provider_label = "Cloud LLM"
     model = ""
@@ -221,8 +233,18 @@ def synthesize_note_single(
         raise ValueError(f"无效的模型标识: {target_id}")
 
     safe_tag = sanitize_filename(f"{provider_label}_{model}").replace(" ", "_")
-    note_path = out_dir / f"{outnames.AI_NOTE_PREFIX}{safe_tag}.md"
-    note_path.write_text(note_md + "\n", encoding="utf-8")
+    folder = outnames.status_path(out_dir).parent if out_dir.is_file() else out_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    number = 1
+    while True:
+        suffix = "" if number == 1 else f" ({number})"
+        note_path = folder / f"{outnames.AI_NOTE_PREFIX}{safe_tag}{suffix}.md"
+        try:
+            with note_path.open("x", encoding="utf-8") as f:
+                f.write(note_md + "\n")
+            break
+        except FileExistsError:
+            number += 1
 
     return {
         "ok": True,

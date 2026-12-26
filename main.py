@@ -227,7 +227,7 @@ def run_pipeline(
     # ------------------------------------------------------------------
     # Stage 3: Package deliverables & cleanup
     # ------------------------------------------------------------------
-    console.print("[bold blue]📦 [阶段 3] 正在打包三源融合交付目录...[/bold blue]")
+    console.print("[bold blue]📦 [阶段 3] 正在导出单份课程文件...[/bold blue]")
     out_dir = build_delivery_package(
         lesson_name=lesson_name,
         total_duration=total_duration,
@@ -257,22 +257,13 @@ def _print_delivery_summary(out_dir: Path, total_duration: float) -> None:
     table.add_column("大小 / 字数", style="green")
     table.add_column("路径", style="dim")
 
-    for p in sorted(out_dir.rglob("*")):
-        if p.is_dir():
-            continue
-        rel = p.relative_to(out_dir)
-        size_kb = p.stat().st_size / 1024.0
-        if p.suffix == ".md":
-            chars = len(p.read_text(encoding="utf-8"))
-            metric = f"{chars:,} 字 ({size_kb:.1f} KB)"
-        else:
-            metric = f"{size_kb:.1f} KB"
-        table.add_row(str(rel), metric, str(p))
+    chars = len(out_dir.read_text(encoding="utf-8"))
+    table.add_row(out_dir.name, f"{chars:,} 字", str(out_dir))
 
     console.print(table)
     console.print(
         f"[bold green]✅ 课程时长 {format_duration_human(total_duration)} 全部处理完成！[/bold green]\n"
-        f"[bold]输出目录：[/bold]{out_dir}"
+        f"[bold]发给 AI：[/bold]{out_dir}"
     )
 
 

@@ -1,8 +1,24 @@
-# Course2Notion (v4.7.1)
+# Course2Notion (v4.8.0)
 
 > **主打云端轻量化、极强自定义**的课程视频 / 音频 + 随堂讲义（DOCX / PDF / PPTX）自动化转录与 Notion 笔记 macOS 原生桌面应用。
 
 ---
+
+## v4.8.0 每节课一份文件
+
+- 在「批量工作台」添加讲义、视频或录音。完成后在「发给 AI」点击「访达打开」，将选中的 `日期_序号_课程名.md` 交给 AI。
+- 课程材料、时间戳和选定的整理要求放在同一个文件里。超过旧版字数阈值仍会保留全文。历史页通过文件开头的标记识别改过名的课程。
+- 选择模板只嵌入指令。按需在「更多选项」手动调用笔记模型，每次生成都单独保留。转录和画面识别仍会使用已配置的服务。
+- 旧版目录可继续查看。打开历史不会改动旧文件。内部任务记录和选做的模型笔记在输出目录的隐藏目录 `.course2notion` 下。
+
+## 在 GitHub 构建
+
+推送到 main 或在 Actions 中手动运行 Course2Notion macOS。工作流在 Apple Silicon 上运行测试、生成签名应用和 DMG，上传 7 天有效的安装包和 SHA256SUMS。工作流不自动发布 Release。构建沿用经过 SHA-256 校验的 v4.7.1 运行环境、图标和音视频工具，程序代码和启动器使用当前提交。若调整依赖，请同步更新运行环境及校验值。
+
+当前安装包使用本机 python.org 的 Python 3.13 框架，采用临时签名。历史版本的输出说明仅适用于当时的版本。
+
+<details>
+<summary>历史更新记录</summary>
 
 ## v4.7.1 新增：一键安装更新并自动重启
 
@@ -64,17 +80,7 @@
 
 ---
 
-## 从源码构建 `.app` 与 `.dmg`（macOS）
-
-```bash
-brew install ffmpeg
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
-# 打包独立 .app 并生成 .dmg 安装包
-./build_mac_app.sh ./dist --dmg
-```
+</details>
 
 ## License
 MIT

@@ -50,7 +50,20 @@ def split_part_relpath(index: int, total: int | None = None) -> str:
     return f"{SPLIT_DIR}/{split_part_filename(index, total)}"
 
 
+def delivery_id(path: Path) -> str:
+    if path.suffix.lower() != ".md" or not path.is_file() or path.is_symlink():
+        return ""
+    with path.open("rb") as f:
+        match = re.fullmatch(rb"<!-- course2notion:([a-f0-9]{32}) -->", f.readline(100).strip())
+    return match.group(1).decode() if match else ""
+
+
 def status_path(out_dir: Path) -> Path:
+    if out_dir.is_file():
+        uid = delivery_id(out_dir)
+        if not uid:
+            raise ValueError("不是 C2N 课程文件")
+        return out_dir.parent / INTERNAL_DIR / uid / TASK_INFO
     return out_dir / INTERNAL_DIR / TASK_INFO
 
 
@@ -72,6 +85,8 @@ def prompt_path(out_dir: Path) -> Path:
 
 
 def merged_path(out_dir: Path) -> Path:
+    if out_dir.is_file():
+        return out_dir
     for name in (MERGED_PACK, PREVIOUS_MERGED_PACK, LEGACY_MERGED_PACK):
         p = out_dir / name
         if p.exists():

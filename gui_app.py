@@ -33,7 +33,7 @@ from webview.dom import DOMEventHandler
 from config import Settings, save_user_env
 from doc_parser import parse_materials_to_markdown
 from ear_transcriber import transcribe_ear
-from exporter import build_delivery_package, ensure_usage_guide
+from exporter import build_delivery_package, render_request
 import output_names as outnames
 import update_checker as updater
 from eye_analyzer import analyze_eye
@@ -630,7 +630,7 @@ class Course2NotionAPI:
             seq = self._take_sequence()
         while True:
             candidate = out_root / f"{date_prefix}_{seq:02d}_{stem}"
-            if not candidate.exists():
+            if not candidate.exists() and not candidate.with_name(candidate.name + ".md").exists():
                 break
             seq += 1
         self._next_sequence = max(self._next_sequence, seq + 1)
@@ -967,8 +967,6 @@ class Course2NotionAPI:
         in status.json. This lets a failed/partial lesson resume instead of
         re-spending API quota from zero.
         """
-        if default_root.exists():
-            return default_root
         work_root = self.settings.work_dir
         if not work_root.exists():
             return default_root
@@ -995,6 +993,9 @@ class Course2NotionAPI:
             chosen = matches[0][1]
             self._log(f"♻️ 已找到上次未完成的缓存目录，继续复用：{chosen.name}")
             return chosen
+        if default_root.exists():
+            # Same sequence/title can point to a completely different source.
+            return work_root / f"{uuid.uuid4().hex[:10]}_{safe_stem}"
         return default_root
 
     def _execute_single_task(self, task: Dict[str, Any]) -> None:
@@ -1176,7 +1177,7 @@ class Course2NotionAPI:
             # Stage 3: Export
             wait_if_paused()
             self._set_stage("export", "running")
-            self._set_job(progress=94, headline=f"[{lesson_name}] 阶段 4/4：打包交付包...")
+            self._set_job(progress=94, headline=f"[{lesson_name}] 阶段 4/4：生成单份课程文件...")
             out_dir = build_delivery_package(
                 lesson_name=lesson_name,
                 total_duration=total_duration,
@@ -1217,14 +1218,14 @@ class Course2NotionAPI:
             self._set_job(
                 status="done",
                 progress=100,
-                headline=f"🎉 《{lesson_name}》转录完成！共 {len(deliverables)} 份 Markdown 文件",
+                headline=f"🎉 《{lesson_name}》转录完成！可以发给 AI 了",
                 output_dir=str(out_dir),
                 deliverables=deliverables,
             )
             self._log(f"🎉 完成交付：{out_dir}")
             native_sent = _send_notification(
                 "Course2Notion",
-                f"《{lesson_name}》转录完成，可一键直出笔记或同步 Notion！",
+                f"《{lesson_name}》转录完成，请将课程文件发给 AI。",
             )
             if not native_sent:
                 self._log("ℹ️ 通知权限未开启，本次使用系统脚本通知。点顶部「请求通知权限」并允许后，后续通知会显示 C2N 图标。")
@@ -1371,86 +1372,13 @@ class Course2NotionAPI:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def export_prompt_template(self, out_dir: str, skill_id: str) -> Dict[str, Any]:
-        """Render the chosen Skill into 05_AI整理提示词.md (zero LLM API cost)."""
+    def copy_prompt_template(self, out_dir: str, skill_id: str) -> Dict[str, Any]:
         try:
-            from skills import get_skill_by_id
-
-            self.settings = Settings.load()
-            folder = Path(out_dir)
-            if not folder.exists():
-                return {"ok": False, "error": "输出目录不存在"}
-            outnames.migrate_legacy_output_dir(folder)
-            skill = get_skill_by_id(skill_id)
-            template = (skill or {}).get("content", "").strip()
-            if not template:
-                return {"ok": False, "error": "所选 Skill 内容为空"}
-
-            st = outnames.load_output_status(folder)
-            stats = st.get("stats", {})
-            lesson_name = st.get("lesson_name") or folder.name
-            duration = stats.get("duration_human") or "未知"
-            docx_c = int(stats.get("docx_chars") or 0)
-            ear_c = int(stats.get("ear_chars") or 0)
-            eye_c = int(stats.get("eye_chars") or 0)
-            merged_c = int(stats.get("merged_chars") or 0)
-
-            parts_dir = folder / outnames.SPLIT_DIR
-            part_files = sorted(
-                parts_dir.glob("*.md"),
-                key=lambda p: (int(re.search(r"第(\d+)部分", p.name).group(1)) if re.search(r"第(\d+)部分", p.name) else 0, p.name),
-            ) if parts_dir.exists() else []
-            split_parts = [f"{outnames.SPLIT_DIR}/{p.name}" for p in part_files]
-
-            file_lines = [
-                f"- `{outnames.TEACHER_HANDOUT}`（老师原版讲义：拼写与教材原句的基准）",
-                f"- `{outnames.EAR_TRANSCRIPT}`（课堂录音逐字稿）",
-                f"- `{outnames.EYE_VISUAL}`（课堂画面 PPT / 板书 / 红笔标注）",
-                f"- `{outnames.MERGED_PACK}`（三份材料的完整合集）",
-            ]
-            for sp in split_parts:
-                file_lines.append(f"- `{sp}`（超长自动切分分段）")
-
-            if split_parts:
-                p_names = "、".join(f"`{sp}`" for sp in split_parts)
-                split_notice = (
-                    f"> ⚠️ **超长内容分轮发送提醒**：本课合并材料共 **{merged_c:,} 字**，"
-                    f"已切分为 **{len(split_parts)} 个分段**（{p_names}），请按顺序分轮发给 AI 后再统一生成笔记。"
-                )
-            else:
-                split_notice = f"> ✅ **单轮直发提示**：本课合并材料共 **{merged_c:,} 字**，可直接与本提示词一次性发给 AI。"
-
-            rendered = template
-            if "{{SPLIT_NOTICE}}" not in rendered:
-                rendered = (
-                    f"{split_notice}\n\n"
-                    f"> 本课：`{lesson_name}` | 时长：`{duration}` | "
-                    f"字数：讲义 {docx_c:,} / 课堂录音 {ear_c:,} / 画面板书 {eye_c:,} / 合计 {merged_c:,}\n\n---\n\n"
-                    + rendered
-                )
-            for k, v in {
-                "{{SPLIT_NOTICE}}": split_notice,
-                "{{LESSON_NAME}}": lesson_name,
-                "{{DURATION}}": duration,
-                "{{DOCX_CHARS}}": f"{docx_c:,}",
-                "{{EAR_CHARS}}": f"{ear_c:,}",
-                "{{EYE_CHARS}}": f"{eye_c:,}",
-                "{{TOTAL_CHARS}}": f"{merged_c:,}",
-                "{{FILE_LIST}}": "\n".join(file_lines),
-            }.items():
-                rendered = rendered.replace(k, v)
-
-            rendered = outnames.localize_prompt_text(rendered, total_parts=len(split_parts))
-            out_prompt = folder / outnames.AI_PROMPT
-            out_prompt.write_text(rendered + "\n", encoding="utf-8")
-            ensure_usage_guide(folder)
-            return {
-                "ok": True,
-                "path": str(out_prompt),
-                "name": out_prompt.name,
-                "skill_name": skill.get("name", ""),
-                "chars": len(rendered),
-            }
+            target = Path(out_dir)
+            info = outnames.load_output_status(target)
+            prompt = render_request(skill_id, info.get("lesson_name") or target.stem, info.get("stats", {}))
+            _copy_to_clipboard(prompt)
+            return {"ok": True, "chars": len(prompt)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1510,6 +1438,13 @@ class Course2NotionAPI:
     def _scan_deliverables(self, out_dir: Path) -> List[Dict[str, Any]]:
         if not out_dir.exists():
             return []
+        if out_dir.is_file():
+            return [{
+                "rel": out_dir.name, "name": out_dir.name, "path": str(out_dir),
+                "desc": "直接把这份文件发给 AI", "priority": 0,
+                "chars": len(out_dir.read_text(encoding="utf-8")),
+                "size_human": _human_size(out_dir.stat().st_size),
+            }]
         order_priority = {
             outnames.USAGE_GUIDE: 0,
             outnames.AI_PROMPT: 2,
@@ -1575,21 +1510,23 @@ class Course2NotionAPI:
             return []
         entries: List[Dict[str, Any]] = []
         for d in sorted(out_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-            if not d.is_dir() or d.name.startswith("."):
+            if d.name.startswith(".") or d.is_symlink():
                 continue
-            # Upgrade folders made by v4.5.1 or earlier only when the History tab
-            # is opened; new exports are already in the Chinese layout.
-            try:
-                outnames.migrate_legacy_output_dir(d)
-                ensure_usage_guide(d)
-            except Exception:
-                pass
+            if d.is_file():
+                if not outnames.delivery_id(d):
+                    continue
+            elif not d.is_dir():
+                continue
             st = outnames.load_output_status(d)
             stats = st.get("stats", {})
             entries.append(
                 {
-                    "name": d.name,
+                    "name": d.stem if d.is_file() else d.name,
                     "path": str(d),
+                    "notes": [
+                        {"name": n.name, "path": str(n)}
+                        for n in sorted(outnames.status_path(d).parent.glob(outnames.AI_NOTE_PREFIX + "*.md"))
+                    ] if d.is_file() else [],
                     "duration": stats.get("duration_human", ""),
                     "merged_chars": stats.get("merged_chars", 0),
                     "completed_at": st.get("completed_at", ""),
@@ -2013,7 +1950,7 @@ HTML_UI = r"""<!DOCTYPE html>
     </div>
     <div class="tabs">
       <button class="tab-btn active" id="tabWork" onclick="switchTab('work')">✨ 批量工作台</button>
-      <button class="tab-btn" id="tabHistory" onclick="switchTab('history')">📚 领取 MD / 直出笔记</button>
+      <button class="tab-btn" id="tabHistory" onclick="switchTab('history')">📚 发给 AI</button>
       <button class="tab-btn" id="tabSkills" onclick="switchTab('skills')">🧠 笔记 Skill</button>
       <button class="tab-btn" id="tabSettings" onclick="switchTab('settings')">⚙️ 设置</button>
     </div>
@@ -2063,11 +2000,11 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <div id="skillHintBar" style="margin-top:10px; padding:7px 12px; border-radius:10px; font-size:12px; line-height:1.45; background:rgba(15,23,42,0.035); border:1px solid rgba(15,23,42,0.06); color:var(--muted);">
-        <span id="skillHintText">纯转录模式：仅输出原始文字稿与合并包，不调用笔记大模型，零额外 API 消耗。</span>
+        <span id="skillHintText">每节课只生成一个 Markdown 文件。将它发给 AI 即可，不会自动调用笔记模型。</span>
       </div>
 
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-top:12px;">
-        <div style="font-size:12px; color:var(--muted); line-height:1.5;"><b style="color:var(--text);">📚 课程分组</b> · 一组 = 一节课（讲义 + 视频）。可先加第一节课并加入队列，再点右侧「新建下一组」加第二节课；也会按你的添加顺序自动排队，输出到 <code>序号_课程名</code> 独立文件夹。</div>
+        <div style="font-size:12px; color:var(--muted); line-height:1.5;"><b style="color:var(--text);">📚 课程分组</b> · 一组 = 一节课（讲义 + 视频）。可先加第一节课并加入队列，再点右侧「新建下一组」加第二节课；也会按你的添加顺序自动排队，输出到 <code>日期_序号_课程名.md</code>。</div>
         <button class="btn btn-secondary btn-xs" id="btnNewGroup" onclick="newGroup()" disabled>➕ 新建下一组</button>
       </div>
 
@@ -2111,7 +2048,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <div class="stage-box" id="st-doc">📄 1. 解析讲义</div>
         <div class="stage-box" id="st-media">🎬 2. 智能抽帧</div>
         <div class="stage-box" id="st-cloud">⚡ 3. 双轨识别</div>
-        <div class="stage-box" id="st-export">📦 4. 打包交付</div>
+        <div class="stage-box" id="st-export">📦 4. 导出文件</div>
       </div>
       <div class="error-banner hidden" id="errorBanner"></div>
       <div class="log-box" id="logBox">等待日志...</div>
@@ -2121,11 +2058,11 @@ HTML_UI = r"""<!DOCTYPE html>
     <div class="card hidden" id="claimCard" style="margin-top:14px;">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
         <div>
-          <div style="font-size:15px; font-weight:700; color:#065f46;">🎉 最新完成交付包</div>
+          <div style="font-size:15px; font-weight:700; color:#065f46;">🎉 发给 AI 的课程文件</div>
           <div style="font-size:11.5px; color:var(--muted);" id="claimDirLabel"></div>
         </div>
         <div style="display:flex; gap:8px;">
-          <button class="btn btn-success btn-xs" id="btnCopyPrompt">📋 复制 AI 提示词</button>
+          <button class="btn btn-success btn-xs" id="btnCopyPrompt">📋 复制全文</button>
           <button class="btn btn-secondary btn-xs" id="btnOpenFinder">📂 访达打开</button>
         </div>
       </div>
@@ -2138,8 +2075,8 @@ HTML_UI = r"""<!DOCTYPE html>
     <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
         <div>
-          <div style="font-size:15px; font-weight:700;">📚 历史交付包 · 一键直出笔记 / 多模型对比 / 同步 Notion</div>
-          <div style="font-size:12px; color:var(--muted); margin-top:2px;">可直接复制 MD 发给你的 AI，也可勾选 1 个或多个云端模型一键生成并对比笔记，满意后一键推送到 Notion</div>
+          <div style="font-size:15px; font-weight:700;">📚 课程文件</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px;">点「访达打开」，将选中的文件发给 AI。</div>
         </div>
         <button class="btn btn-secondary btn-xs" onclick="refreshHistory()">🔄 刷新</button>
       </div>
@@ -2315,8 +2252,8 @@ HTML_UI = r"""<!DOCTYPE html>
           <label>长视频切片时长（分钟）</label>
           <input type="text" id="setChunkMin" placeholder="30" />
         </div>
-        <div class="form-field">
-          <label>合并包切分字数阈值</label>
+        <div hidden>
+          <label>旧版切分设置</label>
           <input type="text" id="setMaxChars" placeholder="24000" />
         </div>
         <div class="form-field">
@@ -2415,7 +2352,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const workSel = document.getElementById('workSkillSelect');
     if (workSel) {
       const cur = workSel.value || defaultSkillId || 'none';
-      const noneOpt = '<option value="none">🚫 仅纯转录（不附带 Skill 提示词）</option>';
+      const noneOpt = '<option value="none">📄 直接发给 AI（通用指令）</option>';
       workSel.innerHTML = noneOpt + cachedSkills.map(s => `<option value="${esc(s.id)}">${esc(s.icon || '📝')} ${esc(s.name)}</option>`).join('');
       if (cur === 'none') workSel.value = 'none';
       else if (cur && cachedSkills.some(s => s.id === cur)) workSel.value = cur;
@@ -2550,7 +2487,7 @@ HTML_UI = r"""<!DOCTYPE html>
     const head = document.createElement('div');
     head.className = 'group-head';
     const nameHtml = files.length
-      ? `<input class="group-name-input" value="${esc(g.title)}" title="课程名（默认取视频文件名，决定输出文件夹名与笔记标题）" onchange="renameGroup('${g.id}', this.value)" />`
+      ? `<input class="group-name-input" value="${esc(g.title)}" title="课程名（默认取视频文件名，决定输出文件名与笔记标题）" onchange="renameGroup('${g.id}', this.value)" />`
       : `<span class="group-title">下一节课</span>`;
     head.innerHTML = `
       <div class="file-left" style="gap:7px; flex:1;">
@@ -2566,7 +2503,7 @@ HTML_UI = r"""<!DOCTYPE html>
     if (!files.length) {
       const empty = document.createElement('div');
       empty.className = 'group-empty';
-      empty.textContent = '拖入下一节课的讲义和视频；加入队列后会自动排在上一节后面 → 独立输出文件夹。';
+      empty.textContent = '拖入下一节课的讲义和视频；加入队列后会自动排在上一节后面 → 每节课一个文件。';
       card.appendChild(empty);
       return card;
     }
@@ -2612,7 +2549,7 @@ HTML_UI = r"""<!DOCTYPE html>
         <div style="display:flex; flex-direction:column; gap:6px; flex:1; min-width:0;">
           <div class="file-left">
             <span class="kind-tag ${cls}">${label}${(q.status === 'running' || q.status === 'paused') ? ' ' + q.progress + '%' : ''}</span>
-            ${q.sequence ? `<span class="kind-tag q-pending" title="队列顺序号，同时用于输出文件夹前缀">#${String(q.sequence).padStart(2, '0')}</span>` : ''}
+            ${q.sequence ? `<span class="kind-tag q-pending" title="队列顺序号，同时用于输出文件名前缀">#${String(q.sequence).padStart(2, '0')}</span>` : ''}
             <span class="file-name">${esc(q.title)}</span>
             <span class="file-meta">${q.doc_paths.length ? '+ ' + q.doc_paths.length + ' 份讲义' : ''}</span>
           </div>
@@ -2694,18 +2631,18 @@ HTML_UI = r"""<!DOCTYPE html>
       bar.style.background = 'rgba(15, 23, 42, 0.035)';
       bar.style.borderColor = 'rgba(15, 23, 42, 0.06)';
       txt.style.color = 'var(--muted)';
-      txt.textContent = '纯转录模式：仅输出原始文字稿与合并包，不调用笔记大模型，零额外 API 消耗。';
+      txt.textContent = '每节课只生成一个 Markdown 文件。将它发给 AI 即可，不会自动调用笔记模型。';
     } else {
       bar.style.background = 'rgba(79, 70, 229, 0.055)';
       bar.style.borderColor = 'rgba(79, 70, 229, 0.14)';
       txt.style.color = '#4338ca';
-      txt.textContent = '✨ 已附带笔记 Skill：转录完成后将直接调用云端大模型生成转化后的笔记文件（会额外消耗 API 额度）；只需原始文字稿可切回「仅纯转录」。';
+      txt.textContent = '所选模板会放进同一个课程文件。不会自动调用笔记模型或写入 Notion。';
     }
   }
 
   async function enqueueStaged() {
     const skillVal = document.getElementById('workSkillSelect').value || '';
-    const autoSyn = skillVal !== 'none';
+    const autoSyn = false;
     const res = await window.pywebview.api.enqueue_staged(
       document.getElementById('chkForce').checked,
       document.getElementById('chkKeepTmp').checked,
@@ -2754,7 +2691,7 @@ HTML_UI = r"""<!DOCTYPE html>
 
   async function startJob() {
     const skillVal = document.getElementById('workSkillSelect').value || '';
-    const autoSyn = skillVal !== 'none';
+    const autoSyn = false;
     const res = await window.pywebview.api.start_job(
       document.getElementById('chkForce').checked,
       document.getElementById('chkKeepTmp').checked,
@@ -2817,8 +2754,7 @@ HTML_UI = r"""<!DOCTYPE html>
     document.getElementById('claimCard').classList.remove('hidden');
     document.getElementById('claimDirLabel').textContent = outDir;
     document.getElementById('btnOpenFinder').onclick = () => window.pywebview.api.open_in_finder(outDir);
-    const promptItem = items.find(i => i.rel === '05_AI整理提示词.md' || i.rel === '03_chatgpt_prompt.md');
-    document.getElementById('btnCopyPrompt').onclick = () => { if (promptItem) copyFile(promptItem.path); };
+    document.getElementById('btnCopyPrompt').onclick = () => copyFile(items[0].path);
     const grid = document.getElementById('deliverGrid');
     grid.innerHTML = items.map(item => `
       <div class="md-card">
@@ -2829,7 +2765,6 @@ HTML_UI = r"""<!DOCTYPE html>
         <div class="md-actions">
           <button class="btn btn-primary btn-xs" onclick="copyFile('${escJs(item.path)}')">📋 复制</button>
           <button class="btn btn-secondary btn-xs" onclick="previewFile('${escJs(item.path)}')">👁️ 预览</button>
-          <button class="btn btn-secondary btn-xs" onclick="syncNotion('${escJs(item.path)}', '${escJs(item.name)}')">📤 Notion</button>
         </div>
       </div>
     `).join('');
@@ -2863,7 +2798,7 @@ HTML_UI = r"""<!DOCTYPE html>
             <button class="btn btn-primary btn-xs" onclick="copyFile('${escJs(item.path)}')">📋 复制</button>
             <button class="btn btn-secondary btn-xs" onclick="previewFile('${escJs(item.path)}')">👁️ 预览</button>
             <button class="btn btn-secondary btn-xs" onclick="openFile('${escJs(item.path)}')">↗️ 打开</button>
-            <button class="btn btn-secondary btn-xs" onclick="syncNotion('${escJs(item.path)}', '${escJs(entry.name)}')">📤 同步 Notion</button>
+            ${item.priority === 0 ? '' : `<button class="btn btn-secondary btn-xs" onclick="syncNotion('${escJs(item.path)}', '${escJs(entry.name)}')">📤 同步 Notion</button>`}
           </div>
         </div>
       `).join('');
@@ -2878,17 +2813,19 @@ HTML_UI = r"""<!DOCTYPE html>
             <button class="btn btn-secondary btn-xs" onclick="window.pywebview.api.open_in_finder('${escJs(entry.path)}')">📂 访达打开</button>
           </div>
           <div class="deliver-grid">${cards}</div>
-          <div class="llm-panel">
+          <details class="llm-panel">
+            <summary style="cursor:pointer;">更多选项 · 手动生成笔记</summary>
+            ${(entry.notes || []).map(n => `<div class="md-actions" style="margin:8px 0"><button class="btn btn-secondary btn-xs" onclick="previewFile('${escJs(n.path)}')">${esc(n.name)}</button><button class="btn btn-secondary btn-xs" onclick="syncNotion('${escJs(n.path)}', '${escJs(entry.name)}')">同步 Notion</button></div>`).join('')}
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
               <strong style="font-size:12.5px;">✨ 选择笔记 Skill + 多模型一键直出（勾选多个自动并排对比）</strong>
               <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
                 <select id="histSkill-${idx}" style="border:1px solid var(--border); border-radius:8px; padding:5px 8px; font-size:11.5px; background:white; max-width:220px;">${skillOptsHtml}</select>
-                <button class="btn btn-secondary btn-xs" onclick="exportPromptOnly(${idx}, '${escJs(entry.path)}')" title="仅将所选 Skill 生成或更新为 05_AI整理提示词.md（零 API 消耗）">📝 导出提示词模板</button>
+                <button class="btn btn-secondary btn-xs" onclick="exportPromptOnly(${idx}, '${escJs(entry.path)}')" title="只复制指令，不生成额外文件">📝 复制提示词</button>
                 <button class="btn btn-primary btn-xs" id="btnGen-${idx}" onclick="runMultiModel(${idx}, '${escJs(entry.path)}', '${escJs(entry.name)}')">⚡ 一键生成 / 对比</button>
               </div>
             </div>
             <div class="llm-checks">${llmChips}</div>
-          </div>
+          </details>
         </div>
       `;
     }).join('');
@@ -2896,10 +2833,9 @@ HTML_UI = r"""<!DOCTYPE html>
 
   async function exportPromptOnly(idx, outDir) {
     const skillId = (document.getElementById(`histSkill-${idx}`) || {}).value || '';
-    const res = await window.pywebview.api.export_prompt_template(outDir, skillId);
+    const res = await window.pywebview.api.copy_prompt_template(outDir, skillId);
     if (!res.ok) return showToast('❌ ' + res.error);
-    showToast(`✅ 已生成 ${res.name || '05_AI整理提示词.md'}（${res.chars.toLocaleString()} 字，零 API 消耗）`);
-    refreshHistory();
+    showToast('✅ 已复制模板指令');
   }
 
   async function runMultiModel(idx, outDir, lessonTitle) {

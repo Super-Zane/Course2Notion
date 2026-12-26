@@ -1,6 +1,6 @@
 #!/usr/bin/env zsh
 # Builds a 100% self-contained, relocatable macOS GUI App: Course2Notion.app
-# Optional: pass --dmg as 2nd arg to also generate Course2Notion-v4.0.0-arm64.dmg installer
+# Optional: pass --dmg as 2nd arg to also generate Course2Notion-v4.8.0-arm64.dmg installer
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -27,9 +27,15 @@ cp -R "$PROJECT_DIR/prompts" "$APP_PATH/Contents/Resources/app/"
 cp "$PROJECT_DIR/requirements.txt" "$APP_PATH/Contents/Resources/app/"
 
 # 2. Bundle virtual environment inside the .app
-if [[ -d "$PROJECT_DIR/.venv" ]]; then
+VENV_DIR="$PROJECT_DIR/.venv"
+BIN_SRC="$PROJECT_DIR/bin"
+if [[ -n "${C2N_BASE_RESOURCES:-}" ]]; then
+  VENV_DIR="$C2N_BASE_RESOURCES/app/.venv"
+  BIN_SRC="$C2N_BASE_RESOURCES/bin"
+fi
+if [[ -d "$VENV_DIR" ]]; then
   echo "📦 正在将 Python 运行环境打包进 Course2Notion.app 内部..."
-  cp -R "$PROJECT_DIR/.venv" "$APP_PATH/Contents/Resources/app/.venv"
+  cp -R "$VENV_DIR" "$APP_PATH/Contents/Resources/app/.venv"
   find "$APP_PATH/Contents/Resources/app/.venv" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 else
   echo "❌ 未找到 .venv，请先创建并安装 requirements.txt"
@@ -41,12 +47,17 @@ fi
 # therefore the running process would otherwise be identified as org.python.python
 # (Python rocket icon in Cmd+Tab, Dock and notifications).  Embedding a copy with our
 # bundle id / name / icon makes LaunchServices identify the process as Course2Notion.
+if [[ -n "${C2N_BASE_RESOURCES:-}" ]]; then
+  PYTHON_APP_SRC="$C2N_BASE_RESOURCES/Python.app"
+  sed -i '' '/^command = /d' "$APP_PATH/Contents/Resources/app/.venv/pyvenv.cfg"
+else
 PYTHON_REAL="$("$PROJECT_DIR/.venv/bin/python" -c 'import os,sys; print(os.path.realpath(sys.executable))')"
 PYTHON_FRAMEWORK_VERSION="$(dirname "$(dirname "$PYTHON_REAL")")"
 PYTHON_APP_SRC="$PYTHON_FRAMEWORK_VERSION/Resources/Python.app"
+fi
 PYTHON_APP_DST="$APP_PATH/Contents/Resources/Python.app"
 if [[ ! -d "$PYTHON_APP_SRC" ]]; then
-  echo "❌ 未找到 Python.app（来自 $PYTHON_REAL）"
+  echo "❌ 未找到 Python.app（来自 $PYTHON_APP_SRC）"
   exit 1
 fi
 cp -R "$PYTHON_APP_SRC" "$PYTHON_APP_DST"
@@ -60,12 +71,12 @@ cp "$ICON_ICNS" "$PYTHON_APP_DST/Contents/Resources/AppIcon.icns"
 codesign --force --deep --sign - "$PYTHON_APP_DST"
 
 # 3. Bundle static ffmpeg/ffprobe if placed in ./bin/ (or symlink/copy local binaries for self-contained use)
-if [[ -f "$PROJECT_DIR/bin/ffmpeg" ]]; then
-  cp "$PROJECT_DIR/bin/ffmpeg" "$APP_PATH/Contents/Resources/bin/ffmpeg"
+if [[ -f "$BIN_SRC/ffmpeg" ]]; then
+  cp "$BIN_SRC/ffmpeg" "$APP_PATH/Contents/Resources/bin/ffmpeg"
   chmod +x "$APP_PATH/Contents/Resources/bin/ffmpeg"
 fi
-if [[ -f "$PROJECT_DIR/bin/ffprobe" ]]; then
-  cp "$PROJECT_DIR/bin/ffprobe" "$APP_PATH/Contents/Resources/bin/ffprobe"
+if [[ -f "$BIN_SRC/ffprobe" ]]; then
+  cp "$BIN_SRC/ffprobe" "$APP_PATH/Contents/Resources/bin/ffprobe"
   chmod +x "$APP_PATH/Contents/Resources/bin/ffprobe"
 fi
 
@@ -118,6 +129,7 @@ int main(int argc, char *argv[]) {
 
     setenv("PATH", path_env, 1);
     setenv("PYTHONUNBUFFERED", "1", 1);
+    setenv("PYTHONDONTWRITEBYTECODE", "1", 1);
     /* Make sys.executable / sys.prefix point to the bundled .venv while the
        actual Mach-O bundle is our C2N-branded Python.app copy. */
     setenv("__PYVENV_LAUNCHER__", python_launcher, 1);
@@ -170,9 +182,9 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>4.7.1</string>
+  <string>4.8.0</string>
   <key>CFBundleVersion</key>
-  <string>22</string>
+  <string>23</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -202,19 +214,21 @@ PLIST
 
 codesign --force --sign - "$APP_PATH"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-"$LSREGISTER" -f "$PYTHON_APP_DST"
-"$LSREGISTER" -f "$APP_PATH"
+if [[ "${CI:-}" != "true" ]]; then
+  "$LSREGISTER" -f "$PYTHON_APP_DST"
+  "$LSREGISTER" -f "$APP_PATH"
+fi
 touch "$APP_PATH"
 echo "✅ 已打包独立版 Course2Notion.app: $APP_PATH"
 
 if [[ "$MAKE_DMG" == "--dmg" ]]; then
   DMG_STAGE="$PROJECT_DIR/work/_dmg_stage"
-  DMG_OUT="$OUT_DIR/Course2Notion-v4.7.1-arm64.dmg"
+  DMG_OUT="$OUT_DIR/Course2Notion-v4.8.0-arm64.dmg"
   rm -rf "$DMG_STAGE" "$DMG_OUT"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_PATH" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "Course2Notion v4.7.1" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  hdiutil create -volname "Course2Notion v4.8.0" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
   rm -rf "$DMG_STAGE"
   echo "💿 已生成 macOS 安装包: $DMG_OUT"
 fi

@@ -311,93 +311,71 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertTrue(state["raised"])
         set_gate(None)
 
-    def test_exporter_accepts_explicit_ordered_output_dir(self):
+    def export_single(self, skill_id="none"):
         root = Path(self.tmp.name)
-        docs = root / "doc.md"; docs.write_text("讲义内容", encoding="utf-8")
-        ear = root / "ear.md"; ear.write_text("耳朵内容", encoding="utf-8")
-        eye = root / "eye.md"; eye.write_text("眼睛内容", encoding="utf-8")
-        tmp_dir = root / "tmp"; tmp_dir.mkdir()
-        out = root / "output" / "20261224_07_自定义课程"
-        result = build_delivery_package(
-            lesson_name="自定义课程",
-            total_duration=12.0,
-            docx_md_path=docs,
-            ear_md_path=ear,
-            eye_md_path=eye,
-            status_data={"lesson_name": "自定义课程", "source_video": "/tmp/我的专属视频.mp4"},
-            settings=self.settings,
-            tmp_dir=tmp_dir,
-            keep_tmp=True,
-            skill_id="none",
-            output_dir=out,
-        )
-        self.assertEqual(result, out)
-        self.assertTrue((out / outnames.TEACHER_HANDOUT).exists())
-        self.assertTrue((out / outnames.EAR_TRANSCRIPT).exists())
-        self.assertTrue((out / outnames.EYE_VISUAL).exists())
-        self.assertTrue((out / outnames.MERGED_PACK).exists())
-        self.assertTrue((out / outnames.USAGE_GUIDE).exists())
-        self.assertFalse((out / outnames.AI_PROMPT).exists())
-        self.assertFalse((out / "status.json").exists())
-        self.assertTrue(outnames.status_path(out).exists())
-        guide = (out / outnames.USAGE_GUIDE).read_text(encoding="utf-8")
-        self.assertIn("老师原版讲义", guide)
-        self.assertIn("课堂录音逐字稿", guide)
-        self.assertIn("课堂画面板书", guide)
-        self.assertIn("推荐怎么用", guide)
-        self.assertIn("纯转录模式", guide)
-        self.assertIn("我的专属视频.mp4", guide)
-        for name in (outnames.TEACHER_HANDOUT, outnames.EAR_TRANSCRIPT, outnames.EYE_VISUAL, outnames.MERGED_PACK):
-            text = (out / name).read_text(encoding="utf-8")
-            self.assertIn("我的专属视频.mp4", text, name)
-            self.assertIn("自定义课程", text, name)
-
-    def test_exporter_splits_into_chinese_parts_and_prompt_uses_new_names(self):
-        root = Path(self.tmp.name)
-        docs = root / "doc.md"; docs.write_text("老师讲义" * 200, encoding="utf-8")
-        ear = root / "ear.md"; ear.write_text("录音逐字稿" * 200, encoding="utf-8")
-        eye = root / "eye.md"; eye.write_text("画面板书" * 200, encoding="utf-8")
-        tmp_dir = root / "tmp"; tmp_dir.mkdir()
         self.settings.max_merged_chars = 600
-        out = root / "output" / "20261224_08_分段课程"
-        build_delivery_package(
-            lesson_name="分段课程",
-            total_duration=12.0,
-            docx_md_path=docs,
-            ear_md_path=ear,
-            eye_md_path=eye,
-            status_data={"lesson_name": "分段课程", "source_video": "/tmp/分段视频.mp4"},
-            settings=self.settings,
-            tmp_dir=tmp_dir,
-            keep_tmp=True,
-            skill_id="builtin_de_b1_sprint",  # built-in skill with FILE_LIST placeholder
-            output_dir=out,
+        inputs = [root / n for n in ("doc.md", "ear.md", "eye.md")]
+        for p, content in zip(inputs, ("教材原文", "录音原句", "板书批注")):
+            p.write_text(content * 8000, encoding="utf-8")
+        return build_delivery_package(
+            "课程", 7812, *inputs,
+            {"source_video": "/private/example/课堂.mp4"}, self.settings,
+            root / "tmp", skill_id=skill_id, output_dir=root / "output" / "20261224_07_课程",
         )
-        part_dir = out / outnames.SPLIT_DIR
-        parts = sorted(part_dir.glob("*.md"))
-        self.assertGreaterEqual(len(parts), 2)
-        self.assertIn("第1部分_共", parts[0].name)
-        self.assertIn("第2部分_共", parts[1].name)
-        prompt = (out / outnames.AI_PROMPT).read_text(encoding="utf-8")
-        self.assertIn(outnames.TEACHER_HANDOUT, prompt)
-        self.assertIn(outnames.MERGED_PACK, prompt)
-        self.assertIn(parts[0].name, prompt)
-        self.assertNotIn("00_teacher_docx.md", prompt)
-        self.assertNotIn("parts/part1.md", prompt)
-        self.assertIn(outnames.SPLIT_DIR, (out / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
 
-        merged = (out / outnames.MERGED_PACK).read_text(encoding="utf-8")
-        self.assertIn("## 📑 本文件包含三部分", merged)
-        self.assertIn("【材料一", merged)
-        self.assertIn("【材料二", merged)
-        self.assertIn("【材料三", merged)
-        self.assertIn("老师讲义" * 50, merged)
-        self.assertIn("录音逐字稿" * 50, merged)
-        self.assertIn("画面板书" * 50, merged)
-        self.assertIn("拆分版", parts[0].read_text(encoding="utf-8"))
-        self.assertIn("分段视频.mp4", parts[0].read_text(encoding="utf-8"))
-        self.assertIn("分段视频.mp4", parts[1].read_text(encoding="utf-8"))
-        self.assertIn("分段视频.mp4", prompt)
+    def test_one_file_all_sources_and_history(self):
+        f = self.export_single()
+        self.assertEqual(f.name, "20261224_07_课程.md")
+        self.assertEqual([p for p in f.parent.iterdir() if not p.name.startswith(".")], [f])
+        body = f.read_text(encoding="utf-8")
+        for content in ("教材原文", "录音原句", "板书批注"):
+            self.assertEqual(body.count(content), 8000)
+        self.assertNotIn("/private/example", body)
+        self.assertIn("课堂.mp4", body)
+        self.assertNotIn(outnames.SPLIT_DIR, body)
+        self.assertIn("Notion", body)
+        renamed = f.rename(f.with_name("我的课.md"))
+        (f.parent / "私人.md").write_text("unrelated")
+        self.assertEqual(outnames.load_output_status(renamed)["lesson_name"], "课程")
+        [entry] = gui_app.Course2NotionAPI().list_history()
+        self.assertEqual(entry["path"], str(renamed))
+        self.assertEqual([x["path"] for x in entry["deliverables"]], [str(renamed)])
+        self.assertEqual(outnames.merged_path(renamed), renamed)
+
+    def test_template_is_inline_and_same_title_preserves_previous_file(self):
+        f = self.export_single()
+        original = f.read_bytes()
+        other = self.export_single("builtin_de_b1_sprint")
+        self.assertNotEqual(f, other)
+        self.assertEqual(f.read_bytes(), original)
+        body = other.read_text()
+        for token in ("{{", "拆分版", outnames.MERGED_PACK, outnames.TEACHER_HANDOUT):
+            self.assertNotIn(token, body)
+        self.assertIn("语法板书", body)
+        self.assertEqual(len(gui_app.Course2NotionAPI().list_history()), 2)
+
+    def test_cache_rejects_same_title_with_different_media(self):
+        old = self.settings.work_dir / "01_lesson"
+        old.mkdir(parents=True)
+        (old / "status.json").write_text(json.dumps({"source_video": "old.mp4"}))
+        actual = gui_app.Course2NotionAPI()._resolve_work_root(old, "lesson", Path("new.mp4"), [])
+        self.assertNotEqual(actual, old)
+
+    def test_manual_notes_do_not_overwrite_or_add_visible_files(self):
+        from unittest.mock import patch
+        import note_synthesizer as notes
+        target = self.export_single()
+        original = target.read_bytes()
+        with patch.object(notes, "get_provider_by_id", return_value={"name":"mock","protocol":"openai"}), \
+             patch.object(notes, "_call_openai_compat", return_value="note") as call:
+            for i in range(2):
+                notes.synthesize_note_single("prov:p:mock", target, self.settings, "builtin_de_b1_sprint")
+            self.assertNotIn("{{", call.call_args.args[0])
+            self.assertIn("录音原句", call.call_args.args[1])
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(len(list(target.parent.glob("*.md"))), 1)
+        [entry] = gui_app.Course2NotionAPI().list_history()
+        self.assertEqual(len(entry["notes"]), 2)
 
     def test_preview_shows_full_merged_file_not_only_first_10k(self):
         api = gui_app.Course2NotionAPI()
@@ -425,11 +403,12 @@ class QueueFeatureTests(unittest.TestCase):
         (legacy / "05_notion_note_TestModel.md").write_text("笔记", encoding="utf-8")
         (legacy / "status.json").write_text('{"lesson_name":"旧版课程","stats":{"duration_human":"10m","merged_chars":2,"split_parts":["parts/part1.md","parts/part2.md"]}}', encoding="utf-8")
 
-        hist = api.list_history()
-        self.assertEqual(len(hist), 1)
-        entry = hist[0]
+        self.assertEqual(len(api.list_history()), 1)
+        self.assertTrue((legacy / "status.json").exists())
+        outnames.migrate_legacy_output_dir(legacy)
+        [entry] = api.list_history()
         rels = [d["rel"] for d in entry["deliverables"]]
-        self.assertIn(outnames.USAGE_GUIDE, rels)
+        self.assertNotIn(outnames.USAGE_GUIDE, rels)
         self.assertIn(outnames.TEACHER_HANDOUT, rels)
         self.assertIn(outnames.MERGED_PACK, rels)
         self.assertIn(outnames.AI_PROMPT, rels)
@@ -455,9 +434,11 @@ class QueueFeatureTests(unittest.TestCase):
         st_path = outnames.status_path(d); st_path.parent.mkdir(parents=True)
         st_path.write_text(json.dumps({"lesson_name":"上一版中文名","stats":{"duration_human":"10m","split_parts":["06_超长分段_分批发给AI/第1部分_共2部分.md"]}}, ensure_ascii=False), encoding="utf-8")
 
-        hist = api.list_history()
-        self.assertEqual(len(hist), 1)
-        rels = [x["rel"] for x in hist[0]["deliverables"]]
+        self.assertEqual(len(api.list_history()), 1)
+        self.assertTrue((d / outnames.PREVIOUS_MERGED_PACK).exists())
+        outnames.migrate_legacy_output_dir(d)
+        [entry] = api.list_history()
+        rels = [x["rel"] for x in entry["deliverables"]]
         self.assertIn(outnames.MERGED_PACK, rels)
         self.assertIn(outnames.split_part_relpath(1, 2), rels)
         self.assertFalse((d / outnames.PREVIOUS_MERGED_PACK).exists())
@@ -466,7 +447,7 @@ class QueueFeatureTests(unittest.TestCase):
         self.assertIn(outnames.MERGED_PACK, prompt)
         self.assertIn(outnames.SPLIT_DIR, prompt)
         self.assertNotIn(outnames.PREVIOUS_MERGED_PACK, prompt)
-        self.assertIn("<!-- course2notion-guide:v3 -->", (d / outnames.USAGE_GUIDE).read_text(encoding="utf-8"))
+        self.assertFalse((d / outnames.USAGE_GUIDE).exists())
         st = outnames.load_output_status(d)
         self.assertEqual(st["stats"]["split_parts"], [outnames.split_part_relpath(1, 2), outnames.split_part_relpath(2, 2)])
         self.assertEqual(st["output_layout"], "chinese-v2")
