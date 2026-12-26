@@ -1,7 +1,7 @@
 name: Course2Notion 4.9 to 4.10 update files
 on:
   push:
-    branches: [feature/handout-update-package]
+    branches: [feature/history-loading]
 permissions:
   contents: read
 jobs:
@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          fetch-depth: 4
+          fetch-depth: 6
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -32,20 +32,20 @@ jobs:
           old=subprocess.check_output(["git","show",base+":build_mac_app.sh"]).decode()
           assert source.split("# 2. Bundle")[1].split("# 6. Write")[0]==old.split("# 2. Bundle")[1].split("# 6. Write")[0]
           plist=source[source.index("<?xml"):source.index("</plist>")+8]+"\n"
-          assert plistlib.loads(plist.encode())["CFBundleShortVersionString"]=="4.10.0"
+          assert plistlib.loads(plist.encode())["CFBundleShortVersionString"]=="4.10.1"
           files=re.search(r"for pyfile in (.*?); do",source)[1].split()
           assert sorted(files)==sorted(p.name for p in Path(".").glob("*.py"))
-          with zipfile.ZipFile("C2N-4.9.0-to-4.10.0.zip","x",compression=zipfile.ZIP_DEFLATED) as z:
+          with zipfile.ZipFile("C2N-4.9.0-to-4.10.1.zip","x",compression=zipfile.ZIP_DEFLATED) as z:
               z.writestr("Contents/Info.plist",plist)
               for name in files:
                   z.write(name,"Contents/Resources/app/"+name)
           PY
-          sha256sum C2N-4.9.0-to-4.10.0.zip | tee SHA256SUMS
+          sha256sum C2N-4.9.0-to-4.10.1.zip | tee SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: C2N-4.10-update
           path: |
-            C2N-4.9.0-to-4.10.0.zip
+            C2N-4.9.0-to-4.10.1.zip
             SHA256SUMS
           if-no-files-found: error
           retention-days: 7

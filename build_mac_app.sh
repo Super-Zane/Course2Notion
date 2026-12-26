@@ -1,6 +1,6 @@
 #!/usr/bin/env zsh
 # Builds a 100% self-contained, relocatable macOS GUI App: Course2Notion.app
-# Optional: pass --dmg as 2nd arg to also generate Course2Notion-v4.10.0-arm64.dmg installer
+# Optional: pass --dmg as 2nd arg to also generate Course2Notion-v4.10.1-arm64.dmg installer
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -194,9 +194,9 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>4.10.0</string>
+  <string>4.10.1</string>
   <key>CFBundleVersion</key>
-  <string>25</string>
+  <string>26</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -235,12 +235,12 @@ echo "✅ 已打包独立版 Course2Notion.app: $APP_PATH"
 
 if [[ "$MAKE_DMG" == "--dmg" ]]; then
   DMG_STAGE="$PROJECT_DIR/work/_dmg_stage"
-  DMG_OUT="$OUT_DIR/Course2Notion-v4.10.0-arm64.dmg"
+  DMG_OUT="$OUT_DIR/Course2Notion-v4.10.1-arm64.dmg"
   rm -rf "$DMG_STAGE" "$DMG_OUT"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_PATH" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "Course2Notion v4.10.0" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  hdiutil create -volname "Course2Notion v4.10.1" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
   rm -rf "$DMG_STAGE"
   echo "💿 已生成 macOS 安装包: $DMG_OUT"
 fi

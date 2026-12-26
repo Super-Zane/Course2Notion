@@ -1536,13 +1536,23 @@ class Course2NotionAPI:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def read_library(self, limit=None) -> Dict[str, Any]:
+        try:
+            return {"ok": True, "entries": self.list_history(limit)}
+        except PermissionError:
+            return {"ok": False, "error": "无法读取课程目录。请检查系统设置中的隐私与安全性 → 文件与文件夹，确认 C2N 可以访问输出目录后点刷新。"}
+        except OSError:
+            return {"ok": False, "error": "课程目录暂时无法读取。请检查输出位置和磁盘连接后点刷新。"}
+
     def list_history(self, limit=None) -> List[Dict[str, Any]]:
         self.settings = Settings.load()
         out_root = self.settings.output_dir
-        if not out_root.exists():
+        try:
+            candidates = list(out_root.iterdir())
+        except FileNotFoundError:
             return []
         entries: List[Dict[str, Any]] = []
-        for d in sorted(out_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        for d in candidates:
             if d.name.startswith(".") or d.is_symlink():
                 continue
             if d.is_file():
@@ -2186,10 +2196,11 @@ HTML_UI = r"""<!DOCTYPE html>
               <option value="0">不拆分</option>
             </select>
           </label>
-          <button class="btn btn-secondary btn-xs" onclick="refreshHistory()">刷新</button>
+          <button id="refreshLibrary" class="btn btn-secondary btn-xs" onclick="refreshHistory()">刷新</button>
         </div>
       </div>
       <div class="library-tip">按编号依次发给同一个 AI，复制后自动选中下一份。点「分段文件」可在访达中一次查看各份。</div>
+      <div id="historyNotice" role="status" class="library-tip" hidden></div>
       <div id="historyContainer"></div>
       <div id="noResults" hidden>未找到匹配的课程</div>
     </div>
@@ -2882,7 +2893,7 @@ HTML_UI = r"""<!DOCTYPE html>
   }
 
   let courses = [];
-  let histGeneration = 0;
+  let historyLoading = false;
   const progressByKey = new Map();
   const rowProgress = e => {
     const id = e.plan.key;
@@ -2901,7 +2912,9 @@ HTML_UI = r"""<!DOCTYPE html>
       el.hidden = !e.name.toLowerCase().includes(q);
       if(!el.hidden) count++;
     });
-    document.getElementById('noResults').hidden = count!==0;
+    const empty = document.getElementById('noResults');
+    empty.textContent = courses.length ? '未找到匹配的课程' : '还没有课程，完成转录后会显示在这里';
+    empty.hidden = count!==0 || !document.getElementById('historyNotice').hidden;
   }
   function choose(i, index) {
     const e=courses[i], p=rowProgress(e);
@@ -2961,12 +2974,39 @@ HTML_UI = r"""<!DOCTYPE html>
     btn.textContent=node.hidden?'更多 ▾':'收起 ▴';
   }
   async function refreshHistory() {
-    const generation=++histGeneration;
-    const cap=document.getElementById('partLimit').value;
-    await refreshSkills();
-    cachedLLMTargets = await window.pywebview.api.get_llm_targets();
-    const entries = await window.pywebview.api.list_history(cap===''?null:Number(cap));
-    if(generation!==histGeneration) return;
+    if (historyLoading) return;
+    historyLoading=true;
+    const notice=document.getElementById('historyNotice');
+    const select=document.getElementById('partLimit');
+    const refresh=document.getElementById('refreshLibrary');
+    refresh.disabled=select.disabled=true;
+    notice.textContent='正在读取课程…';
+    notice.hidden=false;
+    document.getElementById('noResults').hidden=true;
+    const timer=setTimeout(()=>{
+      notice.textContent='正在等待课程目录响应。如果 macOS 提示访问“文稿”，请确认是 Course2Notion 后选择允许。';
+    },2500);
+    try {
+      const cap=select.value;
+      const result=await window.pywebview.api.read_library(cap===''?null:Number(cap));
+      if(!result.ok) {
+        notice.textContent=result.error;
+        return;
+      }
+      await refreshSkills();
+      cachedLLMTargets=await window.pywebview.api.get_llm_targets();
+      notice.hidden=true;
+      renderHistory(result.entries, cap);
+    } catch(err) {
+      notice.hidden=false;
+      notice.textContent='课程列表加载失败。请刷新重试，已保存的文件不会被修改。';
+    } finally {
+      clearTimeout(timer);
+      refresh.disabled=select.disabled=false;
+      historyLoading=false;
+    }
+  }
+  function renderHistory(entries,cap) {
     courses=entries;
     const box=document.getElementById('historyContainer');
     const seconds=entries.reduce((n,e)=>n+Number(e.seconds||0),0);
