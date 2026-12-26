@@ -17,7 +17,7 @@
 
 ## 在 GitHub 构建
 
-推送到 main 或在 Actions 中手动运行 Course2Notion macOS。工作流在 Apple Silicon 上运行测试、生成签名应用和 DMG，上传 7 天有效的安装包和 SHA256SUMS。工作流不自动发布 Release。构建沿用经过 SHA-256 校验的 v4.7.1 运行环境、图标和音视频工具，程序代码和启动器使用当前提交。若调整依赖，请同步更新运行环境及校验值。
+推送到 main 或在 Actions 中手动运行 Course2Notion macOS。默认使用 Apple Silicon 构建机，也可手动选用 Intel Mac 交叉编译。工作流运行测试、生成签名的 arm64 应用和 DMG，上传 7 天有效的安装包和 SHA256SUMS。工作流不自动发布 Release。构建沿用经过 SHA-256 校验的 v4.7.1 运行环境、图标和音视频工具，程序代码和启动器使用当前提交。若调整依赖，请同步更新运行环境及校验值。
 
 当前安装包使用本机 python.org 的 Python 3.13 框架，采用临时签名。历史版本的输出说明仅适用于当时的版本。
 

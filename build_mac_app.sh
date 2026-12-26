@@ -163,7 +163,7 @@ int main(int argc, char *argv[]) {
 }
 EOF
 
-clang -O2 -o "$APP_PATH/Contents/MacOS/Course2Notion" "$LAUNCHER_C"
+clang -arch arm64 -mmacosx-version-min=12.0 -O2 -o "$APP_PATH/Contents/MacOS/Course2Notion" "$LAUNCHER_C"
 rm -rf "$BUILD_TMP"
 
 # 5. Embed custom Retina C2N AppIcon.icns
