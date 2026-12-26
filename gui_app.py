@@ -35,6 +35,7 @@ from doc_parser import parse_materials_to_markdown
 from ear_transcriber import transcribe_ear, transcript_cache
 from exporter import build_delivery_package, render_request
 import output_names as outnames
+import delivery_parts
 import update_checker as updater
 from eye_analyzer import analyze_eye
 from media_processor import load_cached_manifest, process_audio_only, process_media
@@ -1503,7 +1504,34 @@ class Course2NotionAPI:
         items.sort(key=lambda x: (x["priority"], x["rel"]))
         return items
 
-    def list_history(self) -> List[Dict[str, Any]]:
+    def _part_limit(self, limit):
+        if limit is None:
+            limit = self.settings.max_merged_chars
+        return max(1000, int(limit)) if int(limit) > 0 else 0
+
+    def use_part(self, path: str, limit: int, key: str, index: int, action: str) -> dict:
+        try:
+            p = Path(path)
+            if p.parent.resolve() != self.settings.output_dir.resolve() or not outnames.delivery_id(p):
+                raise ValueError("课程已移动，请刷新")
+            actual, parts = delivery_parts.prepare(p, self._part_limit(limit))
+            if actual != key or not 0 <= index < len(parts):
+                raise ValueError("文件或分段已变化，请刷新后重试")
+            item = parts[index]
+            if action == "copy":
+                _copy_to_clipboard(item.text)
+            elif action == "preview":
+                return {"ok": True, "content": item.text}
+            elif action == "finder":
+                files = delivery_parts.reveal_files(p, key, parts)
+                return self.open_in_finder(str(files[index]))
+            else:
+                raise ValueError("未知的分段操作")
+            return {"ok": True, "chars": len(item.text)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def list_history(self, limit=None) -> List[Dict[str, Any]]:
         self.settings = Settings.load()
         out_root = self.settings.output_dir
         if not out_root.exists():
@@ -1519,10 +1547,17 @@ class Course2NotionAPI:
                 continue
             st = outnames.load_output_status(d)
             stats = st.get("stats", {})
+            plan = None
+            if d.is_file():
+                cap = self._part_limit(limit)
+                key, parts = delivery_parts.prepare(d, cap)
+                plan = {"key": key, "limit": cap, "sizes": [len(part.text) for part in parts]}
             entries.append(
                 {
                     "name": d.stem if d.is_file() else d.name,
                     "path": str(d),
+                    "plan": plan,
+                    "seconds": stats.get("duration_seconds", 0),
                     "notes": [
                         {"name": n.name, "path": str(n)}
                         for n in sorted(outnames.status_path(d).parent.glob(outnames.AI_NOTE_PREFIX + "*.md"))
@@ -1533,7 +1568,7 @@ class Course2NotionAPI:
                     "deliverables": self._scan_deliverables(d),
                 }
             )
-        return entries
+        return sorted(entries, key=lambda e: e["completed_at"], reverse=True)
 
     def copy_file_content(self, path: str) -> Dict[str, Any]:
         p = Path(path)
@@ -1937,6 +1972,60 @@ HTML_UI = r"""<!DOCTYPE html>
     margin-top: 10px; padding: 10px 12px; border-radius: 10px;
     background: var(--red-soft); border: 1px solid rgba(239, 68, 68, 0.3); color: #b91c1c; font-size: 12px; user-select: text;
   }
+  /* One lesson, one row. Keep the controls aligned across the entire library. */
+  .app-shell {max-width:1180px}
+  .brand p {max-width:380px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .library {background:#fff;padding:0;overflow:hidden}
+  .library-head,.library-tools,.library-title,.lesson-actions,.part-picker,.extra-actions {display:flex;align-items:center;gap:8px}
+  .library-head {justify-content:space-between;padding:18px 20px 10px;flex-wrap:wrap;gap:10px}
+  .library-title {font-size:18px;font-weight:700;gap:12px}
+  #totals,.library-tools label,.library-tip,.lesson-meta,.part-caption {font-size:12px;color:#59677c;font-weight:450;line-height:1.45}
+  .library-tools input,.library-tools select,.part-picker select {font:inherit;color:#334155;background:white;border:1px solid #dbe1eb;border-radius:8px;padding:0 9px;height:31px}
+  .library-tools input {font-size:12px;width:140px;user-select:text}
+  .library-tools label {display:flex;align-items:center;gap:6px}
+  .library-tools .btn {height:31px}
+  .library-tip {margin:0 20px 14px}
+  .library button:focus-visible,.library select:focus-visible,.library input:focus-visible {outline:3px solid #a5b4fc;outline-offset:2px}
+  .lesson {border-top:1px solid #e6eaf1}
+  .lesson:hover {background:#fafbff}
+  .lesson-row,.library-cols {display:grid;grid-template-columns:minmax(190px,1fr) 182px 300px;gap:14px;align-items:center;padding:14px 20px}
+  .library-cols {background:#f6f8fc;color:#58657a;font-size:12px;font-weight:600;padding-block:8px;border-top:1px solid #e6eaf1}
+  .lesson-info {display:flex;align-items:center;gap:12px;min-width:0}
+  .lesson-doc {color:#5148ce;background:#eeedff;border-radius:10px;flex:none;width:36px;height:42px;display:grid;place-items:center}
+  .lesson-heading {font-size:14.5px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:650}
+  .lesson-meta,.part-caption {margin-top:4px;font-variant-numeric:tabular-nums}
+  .part-caption {font-size:11.5px}
+  .part-picker {gap:4px;min-height:27px}
+  .part-button {position:relative;cursor:pointer;border-radius:7px;border:1px solid #dce1eb;background:#fff;min-width:28px;min-height:28px;color:#475569;font:600 12px -apple-system,sans-serif}
+  .part-button:hover {border-color:var(--primary)}
+  .part-button.copied {border-color:#b9e7d9;background:#e7f8f2;color:#067354}
+  .part-button[aria-pressed=true] {color:var(--primary);border-color:#7065e9;background:#ecebff;box-shadow:0 0 0 1px #7065e9 inset}
+  .part-picker select {font-size:12px;max-width:100%}
+  .single-badge {display:inline-flex;align-items:center;height:26px;padding:0 10px;font-size:12px;background:#e8f6f1;color:#086552;border-radius:8px}
+  .lesson-actions {gap:6px;justify-content:space-between}
+  .lesson-actions .btn,.extra-actions .btn {font-size:12px;height:32px;justify-content:center;padding:0 10px;white-space:nowrap}
+  .lesson-actions .btn-primary {min-width:92px;background:#5046d9;box-shadow:0 2px 3px #4338ca18}
+  .lesson-actions .btn-primary:hover {background:#4138bc}
+  .lesson-more {border:none;background:transparent;color:#535f76;font:600 12px -apple-system,sans-serif;min-height:32px;padding:0 4px;cursor:pointer}
+  .extra-actions {flex-wrap:wrap}
+  .lesson-detail {margin:0 20px 14px;padding:13px;background:#f6f8fc;border-radius:10px}
+  .lesson-detail .llm-panel {background:transparent;border:none;border-top:1px solid #e0e5ee;margin-top:12px;padding:12px 0 0;border-radius:0}
+  .lesson-detail .md-card {margin-top:6px;flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap}
+  #noResults {text-align:center;font-size:13px;color:#677489;padding:30px}
+  #deliverGrid {grid-template-columns:1fr}
+  #deliverGrid .md-card {flex-direction:row;align-items:center;justify-content:space-between}
+  @media(max-width:960px) {
+    .brand p {display:none}
+    .lesson-row,.library-cols {grid-template-columns:minmax(155px,1fr) 164px 286px;padding-inline:14px;gap:10px}
+    .lesson-doc {display:none}
+    .lesson-meta {font-size:11px}
+    .lesson-actions .btn {padding-inline:8px}
+  }
+  @media(max-width:760px) {
+    .library-cols {display:none}
+    .lesson-row {grid-template-columns:1fr auto}
+    .lesson-actions {grid-column:1/-1;justify-content:flex-start}
+  }
 </style>
 </head>
 <body>
@@ -1946,7 +2035,7 @@ HTML_UI = r"""<!DOCTYPE html>
       <div class="brand-badge">C2N</div>
       <div>
         <h1>Course2Notion</h1>
-        <p>轻量云端课程转录 · 智能场景抽帧 · 批量队列 · 多模型笔记对比与 Notion 同步</p>
+        <p>课程转录与笔记整理</p>
       </div>
     </div>
     <div class="tabs">
@@ -2001,7 +2090,7 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <div id="skillHintBar" style="margin-top:10px; padding:7px 12px; border-radius:10px; font-size:12px; line-height:1.45; background:rgba(15,23,42,0.035); border:1px solid rgba(15,23,42,0.06); color:var(--muted);">
-        <span id="skillHintText">每节课只生成一个 Markdown 文件。将它发给 AI 即可，不会自动调用笔记模型。</span>
+        <span id="skillHintText">每节课保留一个完整文件。长课可在「发给 AI」分份复制，不自动调用笔记模型。</span>
       </div>
 
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-top:12px;">
@@ -2063,7 +2152,8 @@ HTML_UI = r"""<!DOCTYPE html>
           <div style="font-size:11.5px; color:var(--muted);" id="claimDirLabel"></div>
         </div>
         <div style="display:flex; gap:8px;">
-          <button class="btn btn-success btn-xs" id="btnCopyPrompt">📋 复制全文</button>
+          <button class="btn btn-primary btn-xs" onclick="switchTab('history')">发给 AI →</button>
+          <button class="btn btn-secondary btn-xs" id="btnCopyPrompt">复制全文</button>
           <button class="btn btn-secondary btn-xs" id="btnOpenFinder">📂 访达打开</button>
         </div>
       </div>
@@ -2073,15 +2163,27 @@ HTML_UI = r"""<!DOCTYPE html>
 
   <!-- HISTORY + MULTI-MODEL NOTE SYNTHESIS TAB -->
   <div id="viewHistory" class="hidden">
-    <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-        <div>
-          <div style="font-size:15px; font-weight:700;">📚 课程文件</div>
-          <div style="font-size:12px; color:var(--muted); margin-top:2px;">点「访达打开」，将选中的文件发给 AI。</div>
+    <div class="card library">
+      <div class="library-head">
+        <div class="library-title">课程文件 <span id="totals"></span></div>
+        <div class="library-tools">
+          <input id="findLesson" type="search" aria-label="搜索课程" placeholder="搜索课程" oninput="filterLibrary()">
+          <label>每份上限
+            <select id="partLimit" onchange="refreshHistory()">
+              <option value="">跟随设置</option>
+              <option value="12000">1.2 万字</option>
+              <option value="24000">2.4 万字</option>
+              <option value="40000">4 万字</option>
+              <option value="60000">6 万字</option>
+              <option value="0">不拆分</option>
+            </select>
+          </label>
+          <button class="btn btn-secondary btn-xs" onclick="refreshHistory()">刷新</button>
         </div>
-        <button class="btn btn-secondary btn-xs" onclick="refreshHistory()">🔄 刷新</button>
       </div>
-      <div id="historyContainer" style="display:flex; flex-direction:column; gap:14px;"></div>
+      <div class="library-tip">按编号依次发给同一个 AI，复制后自动选中下一份。点「分段文件」可在访达中一次查看各份。</div>
+      <div id="historyContainer"></div>
+      <div id="noResults" hidden>未找到匹配的课程</div>
     </div>
   </div>
 
@@ -2253,9 +2355,9 @@ HTML_UI = r"""<!DOCTYPE html>
           <label>长视频切片时长（分钟）</label>
           <input type="text" id="setChunkMin" placeholder="30" />
         </div>
-        <div hidden>
-          <label>旧版切分设置</label>
-          <input type="text" id="setMaxChars" placeholder="24000" />
+        <div class="form-field">
+          <label>发给 AI · 每份字数上限（0 表示不拆分）</label>
+          <input type="number" min="0" id="setMaxChars" placeholder="24000" />
         </div>
         <div class="form-field">
           <label style="display:flex; align-items:center; gap:6px; cursor:pointer; margin-top:4px;">
@@ -2632,7 +2734,7 @@ HTML_UI = r"""<!DOCTYPE html>
       bar.style.background = 'rgba(15, 23, 42, 0.035)';
       bar.style.borderColor = 'rgba(15, 23, 42, 0.06)';
       txt.style.color = 'var(--muted)';
-      txt.textContent = '每节课只生成一个 Markdown 文件。将它发给 AI 即可，不会自动调用笔记模型。';
+      txt.textContent = '每节课保留一个完整文件。长课可在「发给 AI」分份复制，不自动调用笔记模型。';
     } else {
       bar.style.background = 'rgba(79, 70, 229, 0.055)';
       bar.style.borderColor = 'rgba(79, 70, 229, 0.14)';
@@ -2771,65 +2873,135 @@ HTML_UI = r"""<!DOCTYPE html>
     `).join('');
   }
 
+  let courses = [];
+  let histGeneration = 0;
+  const progressByKey = new Map();
+  const rowProgress = e => {
+    const id = e.plan.key;
+    if (!progressByKey.has(id)) progressByKey.set(id, {index:0, copied:new Set(), busy:false});
+    return progressByKey.get(id);
+  };
+  const nfmt = n => Number(n || 0).toLocaleString('en-US');
+  const elapsed = s => s ? [Math.floor(s/3600), Math.floor(s/60)%60, Math.floor(s)%60].map(v=>String(v).padStart(2,'0')).join(':') : '';
+  const escapeAttr = s => esc(s).replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  const docIcon = '<span class="lesson-doc" aria-hidden="true"><svg width="21" height="24" viewBox="0 0 22 25" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round"><path d="M4 2h9l5 5v14q0 2-2 2H5q-2 0-2-2V4q0-2 1-2z"/><path d="M12 2v6h6M7 13h7M7 17h5"/></svg></span>';
+  function filterLibrary() {
+    const q = document.getElementById('findLesson').value.trim().toLowerCase();
+    let count=0;
+    courses.forEach((e,i)=>{
+      const el = document.getElementById('lesson-'+i);
+      el.hidden = !e.name.toLowerCase().includes(q);
+      if(!el.hidden) count++;
+    });
+    document.getElementById('noResults').hidden = count!==0;
+  }
+  function choose(i, index) {
+    const e=courses[i], p=rowProgress(e);
+    if(p.busy) return;
+    p.index=Number(index);
+    paintParts(i);
+  }
+  function paintParts(i) {
+    const e=courses[i], p=rowProgress(e), sizes=e.plan.sizes, total=sizes.length;
+    const items = document.getElementById('segments-'+i);
+    let html='<span class="single-badge">整份发送</span>';
+    if (total>5) {
+      html='<select aria-label="选择发送份数" onchange="choose('+i+',this.value)">'+sizes.map((_,k)=>
+        `<option value="${k}" ${p.index===k?'selected':''}>第 ${k+1} / ${total} 份 ${p.copied.has(k)?'✓':''}</option>`).join('')+'</select>';
+    } else if(total>1) {
+      html=sizes.map((size,k)=>`<button class="part-button ${p.copied.has(k)?'copied':''}" aria-pressed="${k===p.index}" aria-label="第 ${k+1} 份，${nfmt(size)} 字${p.copied.has(k)?'，已复制':''}" title="第 ${k+1} 份 · ${nfmt(size)} 字" onclick="choose(${i},${k})">${k+1}</button>`).join('');
+    }
+    items.innerHTML='<div class="part-picker">'+html+'</div><div class="part-caption" aria-live="polite">'+
+      (total>1 ? nfmt(sizes[p.index])+' 字 · 已复制 '+p.copied.size+'/'+total : (p.copied.size?'已复制全文':'无需拆分'))+'</div>';
+    const copy=document.getElementById('send-'+i);
+    copy.disabled=p.busy;
+    copy.textContent=total===1?'复制全文':(p.copied.has(p.index)?'再复制':'复制')+'第 '+(p.index+1)+' 份';
+  }
+  async function deliveryAction(i, action) {
+    const e=courses[i], p=rowProgress(e), k=p.index;
+    if(p.busy) return;
+    p.busy=true;
+    document.getElementById('send-'+i).disabled=true;
+    try {
+      const r=await window.pywebview.api.use_part(e.path,e.plan.limit,e.plan.key,k,action);
+      if(!r.ok) return showToast(r.error);
+      const total=e.plan.sizes.length;
+      if(action==='copy'){
+        p.copied.add(k);
+        if(p.copied.size<total) {
+          let next=(k+1)%total;
+          while(p.copied.has(next)) next=(next+1)%total;
+          p.index=next;
+        }
+        showToast(total===1?'已复制全文':`已复制第 ${k+1}/${total} 份，请粘贴给 AI`);
+      }
+      if(action==='preview'){
+        document.getElementById('previewTitle').textContent=e.name+' · '+(total>1?`第 ${k+1}/${total} 份 · `:'')+nfmt(r.content.length)+' 字';
+        const pre=document.createElement('pre');
+        pre.style.cssText='font:13px/1.6 -apple-system,sans-serif;white-space:pre-wrap;user-select:text;overflow-wrap:anywhere';
+        pre.textContent=r.content;
+        document.getElementById('previewBody').replaceChildren(pre);
+        document.getElementById('previewModal').classList.add('open');
+      }
+    } catch(err) {showToast(String(err));}
+    finally {p.busy=false; if(courses[i]===e) paintParts(i);}
+  }
+  function toggleDetails(i,btn){
+    const node=document.getElementById('detail-'+i);
+    node.hidden=!node.hidden;
+    btn.setAttribute('aria-expanded',String(!node.hidden));
+    btn.textContent=node.hidden?'更多 ▾':'收起 ▴';
+  }
   async function refreshHistory() {
+    const generation=++histGeneration;
+    const cap=document.getElementById('partLimit').value;
     await refreshSkills();
     cachedLLMTargets = await window.pywebview.api.get_llm_targets();
-    const entries = await window.pywebview.api.list_history();
-    const box = document.getElementById('historyContainer');
-    if (!entries.length) {
-      box.innerHTML = '<div style="color:var(--muted); font-size:13px; padding:12px 0;">暂无已完成的转录记录。</div>';
-      return;
-    }
-    const skillOptsHtml = cachedSkills.map(s => `<option value="${esc(s.id)}" ${s.id === defaultSkillId ? 'selected' : ''}>${esc(s.icon || '📝')} ${esc(s.name)}</option>`).join('');
-    box.innerHTML = entries.map((entry, idx) => {
-      const llmChips = cachedLLMTargets.map(t => `
-        <label class="llm-chip ${t.configured ? '' : 'disabled'}" title="${t.configured ? '已配置 Key' : '请先在 ⚙️ 设置中配置对应 API Key'}">
-          <input type="checkbox" class="llm-chk-${idx}" value="${esc(t.id)}" ${t.configured ? '' : 'disabled'} />
-          <span>${esc(t.label)}</span>
-        </label>
-      `).join('');
-
-      const cards = entry.deliverables.map(item => `
-        <div class="md-card" style="background:#f8fafc;">
-          <div>
-            <div class="md-title">${esc(item.rel)}</div>
-            <div class="md-desc">${esc(item.desc)} · ${item.chars.toLocaleString()} 字</div>
-          </div>
-          <div class="md-actions">
-            <button class="btn btn-primary btn-xs" onclick="copyFile('${escJs(item.path)}')">📋 复制</button>
-            <button class="btn btn-secondary btn-xs" onclick="previewFile('${escJs(item.path)}')">👁️ 预览</button>
-            <button class="btn btn-secondary btn-xs" onclick="openFile('${escJs(item.path)}')">↗️ 打开</button>
-            ${item.priority === 0 ? '' : `<button class="btn btn-secondary btn-xs" onclick="syncNotion('${escJs(item.path)}', '${escJs(entry.name)}')">📤 同步 Notion</button>`}
+    const entries = await window.pywebview.api.list_history(cap===''?null:Number(cap));
+    if(generation!==histGeneration) return;
+    courses=entries;
+    const box=document.getElementById('historyContainer');
+    const seconds=entries.reduce((n,e)=>n+Number(e.seconds||0),0);
+    document.getElementById('totals').textContent=entries.length+' 节'+(seconds?' · '+Math.floor(seconds/3600)+' 小时 '+Math.floor(seconds%3600/60)+' 分钟':'');
+    const auto=entries.find(e=>e.plan);
+    if(cap==='' && auto) document.querySelector('#partLimit option').textContent=auto.plan.limit?nfmt(auto.plan.limit)+' 字（默认）':'不拆分（默认）';
+    const skillOptsHtml=cachedSkills.map(s=>`<option value="${escapeAttr(s.id)}" ${s.id===defaultSkillId?'selected':''}>${esc(s.name)}</option>`).join('');
+    box.innerHTML='<div class="library-cols"><span>课程 / 时长 / 字数 / 日期</span><span>发送顺序</span><span>操作</span></div>'+entries.map((e,i)=>{
+      const meta=[elapsed(e.seconds)||e.duration,e.plan?nfmt(e.deliverables[0].chars)+' 字':'',String(e.completed_at||'').slice(0,10)].filter(Boolean).join(' · ');
+      const providerChips=cachedLLMTargets.map(t=>`<label class="llm-chip ${t.configured?'':'disabled'}"><input type="checkbox" class="llm-chk-${i}" value="${escapeAttr(t.id)}" ${t.configured?'':'disabled'} />${esc(t.label)}</label>`).join('');
+      const legacy=e.plan?'':e.deliverables.map((d,j)=>`<div class="md-card"><span>${esc(d.rel)}</span><div class="md-actions"><button class="btn btn-xs btn-secondary" onclick="previewFile(courses[${i}].deliverables[${j}].path)">预览</button><button class="btn btn-xs btn-secondary" onclick="copyFile(courses[${i}].deliverables[${j}].path)">复制</button><button class="btn btn-xs btn-secondary" onclick="openFile(courses[${i}].deliverables[${j}].path)">打开</button><button class="btn btn-xs btn-secondary" onclick="syncNotion(courses[${i}].deliverables[${j}].path,courses[${i}].name)">同步 Notion</button></div></div>`).join('');
+      return `<article id="lesson-${i}" class="lesson">
+        <div class="lesson-row">
+          <div class="lesson-info">${docIcon}<div style="min-width:0"><div class="lesson-heading" title="${escapeAttr(e.name)}">${esc(e.name)}</div><div class="lesson-meta">${esc(meta)}</div></div></div>
+          <div id="segments-${i}">${e.plan?'':'旧版目录'}</div>
+          <div class="lesson-actions">
+          ${e.plan?`<button id="send-${i}" class="btn btn-primary" onclick="deliveryAction(${i},'copy')">复制</button>
+            <button class="btn btn-secondary" onclick="deliveryAction(${i},'preview')">预览</button>
+            <button class="btn btn-secondary" onclick="deliveryAction(${i},'finder')">${e.plan.sizes.length>1?'分段文件':'访达打开'}</button>`:`<button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].path)">打开目录</button>`}
+            <button class="lesson-more" aria-controls="detail-${i}" aria-expanded="false" onclick="toggleDetails(${i},this)">更多 ▾</button>
           </div>
         </div>
-      `).join('');
-
-      return `
-        <div style="border:1px solid var(--border); border-radius:13px; padding:14px; background:white;">
-          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
-            <div>
-              <div style="font-size:14.5px; font-weight:700;">📁 ${esc(entry.name)}</div>
-              <div style="font-size:12px; color:var(--muted);">${entry.duration ? '时长 ' + entry.duration + ' · ' : ''}合计 ${(entry.merged_chars || 0).toLocaleString()} 字 · ${entry.completed_at || ''}</div>
+        <div class="lesson-detail" id="detail-${i}" hidden>
+          ${e.plan?`<div class="extra-actions">
+            <button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].path)">定位原文件</button>
+            <button class="btn btn-secondary" onclick="openFile(courses[${i}].path)">打开原文件</button>
+            <button class="btn btn-secondary" onclick="copyFile(courses[${i}].path)">复制全文</button>
+            <button class="btn btn-secondary" onclick="progressByKey.delete(courses[${i}].plan.key);paintParts(${i})">重置复制进度</button>
+          </div>`:legacy}
+          <div class="llm-panel">
+            <div class="extra-actions"><strong style="font-size:13px">手动生成笔记</strong>
+              <select id="histSkill-${i}" style="max-width:205px;font-size:12px">${skillOptsHtml}</select>
+              <button class="btn btn-secondary" onclick="exportPromptOnly(${i},courses[${i}].path)">复制提示词</button>
+              <button class="btn btn-primary" id="btnGen-${i}" onclick="runMultiModel(${i},courses[${i}].path,courses[${i}].name)">一键生成 / 对比</button>
             </div>
-            <button class="btn btn-secondary btn-xs" onclick="window.pywebview.api.open_in_finder('${escJs(entry.path)}')">📂 访达打开</button>
+            <div class="llm-checks">${providerChips}</div>
+            ${(e.notes||[]).map((n,j)=>`<div class="extra-actions"><button class="btn btn-secondary" onclick="previewFile(courses[${i}].notes[${j}].path)">${esc(n.name)}</button><button class="btn btn-secondary" onclick="syncNotion(courses[${i}].notes[${j}].path,courses[${i}].name)">同步 Notion</button></div>`).join('')}
           </div>
-          <div class="deliver-grid">${cards}</div>
-          <details class="llm-panel">
-            <summary style="cursor:pointer;">更多选项 · 手动生成笔记</summary>
-            ${(entry.notes || []).map(n => `<div class="md-actions" style="margin:8px 0"><button class="btn btn-secondary btn-xs" onclick="previewFile('${escJs(n.path)}')">${esc(n.name)}</button><button class="btn btn-secondary btn-xs" onclick="syncNotion('${escJs(n.path)}', '${escJs(entry.name)}')">同步 Notion</button></div>`).join('')}
-            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-              <strong style="font-size:12.5px;">✨ 选择笔记 Skill + 多模型一键直出（勾选多个自动并排对比）</strong>
-              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-                <select id="histSkill-${idx}" style="border:1px solid var(--border); border-radius:8px; padding:5px 8px; font-size:11.5px; background:white; max-width:220px;">${skillOptsHtml}</select>
-                <button class="btn btn-secondary btn-xs" onclick="exportPromptOnly(${idx}, '${escJs(entry.path)}')" title="只复制指令，不生成额外文件">📝 复制提示词</button>
-                <button class="btn btn-primary btn-xs" id="btnGen-${idx}" onclick="runMultiModel(${idx}, '${escJs(entry.path)}', '${escJs(entry.name)}')">⚡ 一键生成 / 对比</button>
-              </div>
-            </div>
-            <div class="llm-checks">${llmChips}</div>
-          </details>
         </div>
-      `;
+      </article>`;
     }).join('');
+    courses.forEach((e,i)=>{if(e.plan) paintParts(i);});
+    filterLibrary();
   }
 
   async function exportPromptOnly(idx, outDir) {
