@@ -3,6 +3,15 @@
 from __future__ import annotations
 
 import re
+import zipfile
+import hashlib
+from xml.etree import ElementTree as ET
+from tempfile import TemporaryDirectory
+
+import page_ocr
+from pdf_material import parse_pdf
+from utils import save_json
+from run_control import TaskCancelled
 from pathlib import Path
 from typing import Iterator, Optional, Union
 
@@ -71,6 +80,12 @@ def _format_runs(paragraph: Paragraph) -> str:
 
         if is_highlighted:
             formatted = f"=={formatted}=="
+            color = run._r.xpath("./w:rPr/w:highlight/@w:val")
+            if color:
+                formatted += f"〔高亮 {color[0]}〕"
+        rgb = run._r.xpath("./w:rPr/w:color/@w:val")
+        if rgb and re.fullmatch("[0-9a-fA-F]{6}", rgb[0]) and rgb[0] != "000000":
+            formatted += f"〔字色 #{rgb[0]}〕"
 
         parts.append((" " * leading) + formatted + (" " * trailing))
 
@@ -163,7 +178,7 @@ def parse_docx_to_markdown(
         f"# 老师原版讲义：{docx_path.name}",
         "",
         f"> 来源文件：`{docx_path}`",
-        "> 说明：本文件按 Word 原文档段落与表格出现顺序完整解析，作为德语拼写、语法表与教材原句的最高基准。",
+        "> 说明：本文件按 Word 段落与表格顺序提取，版式以原件为准，作为德语拼写、语法表与教材原句的最高基准。",
         "",
         "---",
         "",
@@ -198,27 +213,7 @@ def parse_docx_to_markdown(
 
 
 def _parse_pdf_content(pdf_path: Path) -> str:
-    """Extract text page-by-page from a PDF file using pypdf."""
-    from pypdf import PdfReader
-
-    reader = PdfReader(str(pdf_path))
-    lines: list[str] = [
-        f"# 随堂 PDF 讲义：{pdf_path.name}",
-        "",
-        f"> 来源文件：`{pdf_path}`（共 {len(reader.pages)} 页）",
-        "",
-        "---",
-        "",
-    ]
-    for idx, page in enumerate(reader.pages, start=1):
-        text = (page.extract_text() or "").strip()
-        if not text:
-            continue
-        lines.append(f"## 第 {idx} 页")
-        lines.append("")
-        lines.append(text)
-        lines.append("")
-    return "\n".join(lines).strip() + "\n"
+    return parse_pdf(pdf_path, {"sha256":page_ocr.checksum(pdf_path)}, None)
 
 
 def _parse_pptx_content(pptx_path: Path) -> str:
@@ -268,37 +263,100 @@ def _parse_pptx_content(pptx_path: Path) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def parse_materials_to_markdown(
-    doc_paths: list[Path],
-    output_md_path: Path,
-) -> str:
-    """Parse one or more .docx / .pdf / .pptx / .txt / .md files into a unified 00_teacher_docx.md."""
-    output_md_path.parent.mkdir(parents=True, exist_ok=True)
-    valid_paths = [p for p in doc_paths if p is not None and p.exists()]
+def _office_extra(path, record, cache):
+    prefix = "word" if path.suffix.lower() == ".docx" else "ppt"
+    extra, figures = [], []
+    with zipfile.ZipFile(path) as z:
+        if prefix == "word":
+            if "docProps/app.xml" in z.namelist():
+                pages = ET.fromstring(z.read("docProps/app.xml")).findtext("{*}Pages")
+                if pages and pages.isdigit() and int(pages):
+                    record.update(pages=int(pages), page_source="Word 保存的页数，排版可能变化")
+            if "word/comments.xml" in z.namelist():
+                for c in ET.fromstring(z.read("word/comments.xml")):
+                    extra.append("> Word 批注 " + "".join(t.text or "" for t in c.iterfind(".//{*}t")))
+        else:
+            record.update(pages=sum(bool(re.fullmatch(r"ppt/slides/slide\d+\.xml",name))
+                                    for name in z.namelist()), page_source="幻灯片")
+        for name in z.namelist():
+            if not name.startswith(prefix+"/media/") or name.endswith("/"):
+                continue
+            if name.lower().endswith((".mp4",".mov",".wav",".mp3",".m4a")):
+                continue
+            blob = z.read(name)
+            item = {"image":name}
+            figures.append(item)
+            try:
+                hits = page_ocr.cached(cache,hashlib.sha256(blob).hexdigest(),lambda:page_ocr.image_ocr(blob))
+                item.update(raw_ocr=hits, status="已识别" if hits else "未识别到文字")
+            except Exception as exc:
+                item.update(status="识别失败", error=str(exc))
+                hits = []
+            extra.append(f"### 插图 {len(figures)} · {Path(name).name} · OCR {item['status']}")
+            if hits:
+                extra.append("\n".join(r["text"]+("〔待核实〕" if r["score"]<.65 else "") for r in hits))
+            else:
+                extra.append("〔待核实〕请查看原件中的插图。")
+    record["figures"] = figures
+    if figures:
+        record["ocr"] = f"插图 {len(figures)} 张，识别到文字 {sum(bool(x.get('raw_ocr')) for x in figures)} 张"
+        if any(not s.get("raw_ocr") for s in figures):
+            record["status"] = "插图待核实"
+    return "\n\n".join(extra)
 
-    if not valid_paths:
-        return parse_docx_to_markdown(None, output_md_path)
 
-    if len(valid_paths) == 1 and valid_paths[0].suffix.lower() == ".docx":
-        return parse_docx_to_markdown(valid_paths[0], output_md_path)
-
-    sections: list[str] = []
-    for p in valid_paths:
-        ext = p.suffix.lower()
+def _parse_material(path, record, cache):
+    ext = path.suffix.lower()
+    if ext == ".pdf":
+        return parse_pdf(path, record, cache)
+    if ext in (".docx", ".pptx"):
         if ext == ".docx":
-            tmp_md = output_md_path.with_suffix(".single.tmp.md")
-            sec = parse_docx_to_markdown(p, tmp_md)
-            tmp_md.unlink(missing_ok=True)
-            sections.append(sec.strip())
-        elif ext == ".pdf":
-            sections.append(_parse_pdf_content(p).strip())
-        elif ext == ".pptx":
-            sections.append(_parse_pptx_content(p).strip())
-        elif ext in (".txt", ".md"):
-            raw = p.read_text(encoding="utf-8", errors="replace").strip()
-            sections.append(f"# 随堂文本资料：{p.name}\n\n> 来源文件：`{p}`\n\n---\n\n{raw}")
+            with TemporaryDirectory(dir=cache.parent) as td:
+                text = parse_docx_to_markdown(path, Path(td)/"word.md")
+        else:
+            text = _parse_pptx_content(path)
+        extra = _office_extra(path,record,cache)
+        body = re.sub(r"(?m)^## Slide \d+\s*$", "", text.partition("\n---\n")[2])
+        if not body.strip() and not any(f.get("raw_ocr") for f in record["figures"]):
+            raise ValueError("文档没有可提取的正文")
+        return text + "\n" + extra
+    if ext in (".txt", ".md"):
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            raise ValueError("文本正文为空")
+        return f"# 随堂文本资料：{path.name}\n\n> 来源文件：`{path}`\n\n---\n\n{raw}"
+    raise ValueError(f"未支持的讲义格式 {ext}")
 
-    combined = "\n\n---\n\n".join(s for s in sections if s).strip() + "\n"
-    combined = re.sub(r"\n{3,}", "\n\n", combined)
-    output_md_path.write_text(combined, encoding="utf-8")
+
+def parse_materials_to_markdown(doc_paths: list[Path], output_md_path: Path) -> str:
+    """Write only verified handouts. A failed page prevents a success event and paid stages."""
+    output_md_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest = output_md_path.with_suffix(".materials.json")
+    cache = output_md_path.parent / "ocr"
+    records, sections = [], []
+    if not doc_paths:
+        save_json(manifest, {"files": []})
+        return parse_docx_to_markdown(None,output_md_path)
+    for path in doc_paths:
+        rec = dict(name=path.name, pages=None, page_source="未记录", ocr="无需", missing_pages=[],
+                   review_pages=[], status="已解析")
+        records.append(rec)
+        try:
+            rec["sha256"] = page_ocr.checksum(path)
+            sections.append(_parse_material(path,rec,cache).strip())
+            if page_ocr.checksum(path) != rec["sha256"]:
+                raise ValueError("文件在解析期间发生变化")
+            if rec["review_pages"]:
+                rec["status"] = "有待核实页"
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            rec.update(status="失败", error=str(exc))
+    failed = [r["name"]+" "+r["error"] for r in records if "error" in r]
+    if failed:
+        save_json(manifest,{"files":records,"error":failed})
+        raise ValueError("讲义未通过校验："+" / ".join(failed))
+    combined = "\n\n---\n\n".join(sections).strip()+"\n"
+    output_md_path.write_text(combined,encoding="utf-8")
+    save_json(manifest,{"files":records,"markdown_sha256":page_ocr.checksum(output_md_path)})
     return combined

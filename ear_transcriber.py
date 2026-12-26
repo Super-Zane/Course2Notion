@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import httpx
+from lesson_review import course_roles
 
 from config import Settings
 from run_control import interruptible_sleep, wait_if_paused
@@ -23,18 +24,15 @@ def _infer_speaker_roles(
 ) -> Tuple[Dict[str, str], str]:
     """
     Assign human-friendly speaker tags based on scenario mode:
-      - 'course'    : 【老师 (A)】 / 【我 / 学生 (B)】 / 【说话人 C】
+      - 'course'    : infer from teaching cues; keep IDs on uncertainty
       - 'meeting'   : 【主讲 / 主持人 (A)】 / 【参会者 B】 / 【参会者 C】
       - 'interview' : 【受访者 / 嘉宾 (A)】 / 【主持人 / 提问者 (B)】 / 【嘉宾 C】
       - 'generic'   : 【说话人 A】 / 【说话人 B】 / 【说话人 C】 (neutral, zero role assumption)
     """
     char_counts: Dict[str, int] = {}
-    calls_teacher: Dict[str, int] = {}
     question_counts: Dict[str, int] = {}
     for spk, _, text in utterances:
         char_counts[spk] = char_counts.get(spk, 0) + len(text)
-        if "老师" in text:
-            calls_teacher[spk] = calls_teacher.get(spk, 0) + text.count("老师")
         question_counts[spk] = question_counts.get(spk, 0) + text.count("?") + text.count("？")
 
     if not char_counts:
@@ -66,21 +64,8 @@ def _infer_speaker_roles(
             role_map[host_id] = f"【主持人 / 提问者 ({host_id})】"
             for s in ranked[2:]:
                 role_map[s] = f"【嘉宾 {s}】"
-    else:  # course (default)
-        if len(ranked) == 1:
-            s0 = ranked[0]
-            role_map[s0] = f"【老师 / 主讲 ({s0})】"
-        else:
-            s_top, s_sec = ranked[0], ranked[1]
-            if calls_teacher.get(s_top, 0) >= 3 and calls_teacher.get(s_top, 0) > calls_teacher.get(s_sec, 0) * 2:
-                teacher_id, student_id = s_sec, s_top
-            else:
-                teacher_id, student_id = s_top, s_sec
-
-            role_map[teacher_id] = f"【老师 ({teacher_id})】"
-            role_map[student_id] = f"【我 / 学生 ({student_id})】"
-            for other in ranked[2:]:
-                role_map[other] = f"【说话人 {other}】"
+    else:
+        role_map = course_roles(utterances)
 
     summary_parts = [
         f"{role_map[s]} 占比 {char_counts[s] * 100.0 / total_chars:.1f}% ({char_counts[s]:,} 字)"
@@ -162,10 +147,11 @@ def _transcribe_assemblyai(
         # 2. Submit transcription job
         # CRITICAL: Do NOT pass language_detection, language_code, or prompt alongside
         # speech_models + language_codes (AssemblyAI rejects mutually exclusive params with 400).
+        languages = ["zh", "de"] if settings.diarization_mode=="course" else ["zh", "de", "en"]
         payload: Dict[str, Any] = {
             "audio_url": upload_url,
             "speech_models": settings.assemblyai_speech_models,
-            "language_codes": ["zh", "de", "en"],
+            "language_codes": languages,
             "disfluencies": False,
         }
         if settings.speaker_diarization:
@@ -221,7 +207,7 @@ def _transcribe_assemblyai(
                 text = (utt.get("text") or "").strip()
                 if not text:
                     continue
-                spk = str(utt.get("speaker") or "A")
+                spk = str(utt["speaker"]) if utt.get("speaker") is not None else "?"
                 start_sec = float(utt.get("start", 0)) / 1000.0
                 parsed_utts.append((spk, start_sec, text))
             role_map, speaker_summary = _infer_speaker_roles(parsed_utts, mode=settings.diarization_mode)
@@ -275,7 +261,7 @@ def _transcribe_assemblyai(
     header = [
         "# 课堂录音逐字稿（中德英混说，按时间记录）",
         "",
-        f"> ASR 引擎：AssemblyAI (`speech_models={settings.assemblyai_speech_models}`, `language_codes=['zh', 'de', 'en']`, `speaker_labels={settings.speaker_diarization}`)",
+        f"> ASR 引擎：AssemblyAI (`speech_models={settings.assemblyai_speech_models}`, `language_codes={languages}`, `speaker_labels={settings.speaker_diarization}`)",
         f"> 句段总数：{len(lines)}",
     ]
     if speaker_summary:
@@ -339,7 +325,7 @@ def _transcribe_deepgram(
             text = (utt.get("transcript") or "").strip()
             if not text:
                 continue
-            spk = str(utt.get("speaker", 0))
+            spk = str(utt["speaker"]) if utt.get("speaker") is not None else "?"
             start_sec = float(utt.get("start", 0.0))
             parsed_utts.append((spk, start_sec, text))
         role_map, speaker_summary = _infer_speaker_roles(parsed_utts, mode=settings.diarization_mode)
@@ -444,6 +430,8 @@ def _transcribe_openai_compat_provider(
             with seg_path.open("rb") as f:
                 files = {"file": (seg_path.name, f, "audio/mpeg")}
                 data = {"model": model, "response_format": "json" if json_only else "verbose_json"}
+                if json_only and settings.diarization_mode=="course":
+                    data["prompt"]="德语课堂，中德混合。保留德语原词、变音字母 ä ö ü 和 ß，不翻译成英语。"
                 resp = _request_with_retry(
                     client, "POST", endpoint, headers=headers, files=files, data=data
                 )

@@ -10,6 +10,8 @@ import uuid
 
 from config import Settings
 import output_names as names
+import material_archive
+from lesson_review import review
 from utils import format_duration_human, now_iso, sanitize_filename, save_json
 
 SECTIONS = (
@@ -60,7 +62,7 @@ def render_request(skill_id: str, lesson: str, stats: dict) -> str:
     return prompt.strip()
 
 
-def publish_file(base: Path, text: str, metadata: dict) -> Path:
+def publish_file(base: Path, text: str, metadata: dict, *, before_publish=None) -> Path:
     """Keep a stable ID across Finder renames. Never overwrite another lesson."""
     root = base.parent
     root.mkdir(parents=True, exist_ok=True)
@@ -69,6 +71,12 @@ def publish_file(base: Path, text: str, metadata: dict) -> Path:
     body = header + text.rstrip() + "\n"
     sidecar = root / names.INTERNAL_DIR / uid
     sidecar.mkdir(parents=True, exist_ok=False)
+    if before_publish:
+        try:
+            before_publish(sidecar)
+        except Exception:
+            shutil.rmtree(sidecar, ignore_errors=True)
+            raise
     temporary = sidecar / "pending"
     temporary.write_text(body, encoding="utf-8")
     stem = base.name.encode("utf-8")[:230].decode("utf-8", "ignore")
@@ -110,6 +118,13 @@ def build_delivery_package(
     base = output_dir or settings.output_dir / (datetime.now().strftime("%Y%m%d_") + sanitize_filename(lesson_name))
     texts = [p.read_text(encoding="utf-8").strip() for p in (docx_md_path, ear_md_path, eye_md_path)]
     texts[0] = source_labels(texts[0])
+    sources = [Path(s) for s in status_data.get("source_docs",[]) if s]
+    if not sources and status_data.get("source_docx"):
+        sources = [Path(status_data["source_docx"])]
+    records = material_archive.receipt(docx_md_path, sources)
+    texts[1],texts[2],checks = review(*texts, settings.diarization_mode, base.parent)
+    def archive(folder):
+        material_archive.archive(folder,sources,records,checks,ear_md_path,eye_md_path)
     duration = format_duration_human(total_duration)
     video = Path(str(status_data.get("source_video") or "")).name
     title = f"# {lesson_name}"
@@ -125,10 +140,15 @@ def build_delivery_package(
     }
     selected = skill_id if skill_id is not None else settings.default_skill_id
     request = render_request(selected, lesson_name, stats)
+    if records or checks["corrections"]:
+        request += "\n\n保留原页码和时间戳。原识别只用于追溯，待核实项不可作为确定答案。"
     result = publish_file(
         base, f"{title}\n\n{request}\n\n{MATERIALS}\n\n{materials}",
         {**status_data, "lesson_name": lesson_name, "skill_id": selected,
-         "completed_at": now_iso(), "stats": stats},
+         "completed_at": now_iso(), "stats": stats, "archive_count":len(records),
+         "review_count":sum(r["state"]=="待核实" for r in checks["corrections"])+
+                        sum(len(r["review_pages"]) or int("待核实" in r["status"]) for r in records)},
+        before_publish=archive,
     )
     if not keep_tmp and tmp_dir.exists():
         shutil.rmtree(tmp_dir, ignore_errors=True)

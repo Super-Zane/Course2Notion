@@ -1042,7 +1042,8 @@ class Course2NotionAPI:
             status = {} if force else load_json(status_path)
             status.setdefault("lesson_name", lesson_name)
             status.setdefault("source_video", str(primary_media) if primary_media else None)
-            status.setdefault("source_docs", [str(d) for d in docs])
+            status["source_docs"] = [str(d) for d in docs]
+            status.pop("source_docx",None)
             status.setdefault("started_at", now_iso())
             status.setdefault("stages", {})
             save_json(status_path, status)
@@ -1054,7 +1055,9 @@ class Course2NotionAPI:
             self._update_queue_item(task_id, progress=12)
             docx_md_path = cache_dir / "00_teacher_docx.md"
             doc_text = parse_materials_to_markdown(docs, docx_md_path)
-            self._log(f"✅ 讲义解析完成：{len(doc_text):,} 字")
+            self._log(f"讲义检查完成，{len(doc_text):,} 字")
+            for rec in load_json(docx_md_path.with_suffix(".materials.json")).get("files",[]):
+                self._log(f"{rec['name']} · {rec['status']} · OCR {rec['ocr']} · 待核实页 {rec['review_pages'] or '无'}")
             self._set_stage("doc", "done")
             wait_if_paused()
 
@@ -1215,18 +1218,20 @@ class Course2NotionAPI:
             wait_if_paused()
             self._set_stage("export", "done")
             deliverables = self._scan_deliverables(out_dir)
+            pending = outnames.load_output_status(out_dir).get("review_count", 0)
+            result_text = f"有 {pending} 项待核实，请看原件清单" if pending else "可以发给 AI 了"
             self._update_queue_item(task_id, status="done", progress=100, output_dir=str(out_dir))
             self._set_job(
                 status="done",
                 progress=100,
-                headline=f"🎉 《{lesson_name}》转录完成！可以发给 AI 了",
+                headline=f"🎉 《{lesson_name}》转录完成！{result_text}",
                 output_dir=str(out_dir),
                 deliverables=deliverables,
             )
             self._log(f"🎉 完成交付：{out_dir}")
             native_sent = _send_notification(
                 "Course2Notion",
-                f"《{lesson_name}》转录完成，请将课程文件发给 AI。",
+                f"《{lesson_name}》转录完成，{result_text}。",
             )
             if not native_sent:
                 self._log("ℹ️ 通知权限未开启，本次使用系统脚本通知。点顶部「请求通知权限」并允许后，后续通知会显示 C2N 图标。")
@@ -1557,6 +1562,9 @@ class Course2NotionAPI:
                     "name": d.stem if d.is_file() else d.name,
                     "path": str(d),
                     "plan": plan,
+                    "archive": str(outnames.status_path(d).parent / "原件") if st.get("archive_count") else "",
+                    "receipt": str(outnames.status_path(d).parent / "原件清单.md") if "archive_count" in st else "",
+                    "review_count": st.get("review_count",0),
                     "seconds": stats.get("duration_seconds", 0),
                     "notes": [
                         {"name": n.name, "path": str(n)}
@@ -2983,8 +2991,10 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
         <div class="lesson-detail" id="detail-${i}" hidden>
           ${e.plan?`<div class="extra-actions">
-            <button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].path)">定位原文件</button>
-            <button class="btn btn-secondary" onclick="openFile(courses[${i}].path)">打开原文件</button>
+            <button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].path)">定位合并稿</button>
+            <button class="btn btn-secondary" onclick="openFile(courses[${i}].path)">打开合并稿</button>
+            ${e.archive?`<button class="btn btn-secondary" onclick="window.pywebview.api.open_in_finder(courses[${i}].archive)">老师原件</button>`:''}
+            ${e.receipt?`<button class="btn btn-secondary" onclick="previewFile(courses[${i}].receipt)">原件清单${e.review_count?' · 待核实 '+Number(e.review_count):''}</button>`:''}
             <button class="btn btn-secondary" onclick="copyFile(courses[${i}].path)">复制全文</button>
             <button class="btn btn-secondary" onclick="progressByKey.delete(courses[${i}].plan.key);paintParts(${i})">重置复制进度</button>
           </div>`:legacy}

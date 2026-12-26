@@ -19,7 +19,7 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from config import Settings
-from doc_parser import parse_docx_to_markdown
+from doc_parser import parse_materials_to_markdown
 from ear_transcriber import transcribe_ear, transcript_cache
 from exporter import build_delivery_package
 from eye_analyzer import analyze_eye
@@ -73,7 +73,8 @@ def run_pipeline(
     status = {} if force else load_json(status_path)
     status.setdefault("lesson_name", lesson_name)
     status.setdefault("source_video", str(video_path))
-    status.setdefault("source_docx", str(docx_path) if docx_path else None)
+    status["source_docx"] = str(docx_path) if docx_path else None
+    status["source_docs"] = [str(docx_path)] if docx_path else []
     status.setdefault("started_at", now_iso())
     status.setdefault("stages", {})
     save_json(status_path, status)
@@ -93,14 +94,8 @@ def run_pipeline(
     # Stage 1A: Parse .docx -> 00_teacher_docx.md
     # ------------------------------------------------------------------
     docx_md_path = cache_dir / "00_teacher_docx.md"
-    if docx_md_path.exists() and docx_md_path.stat().st_size > 20 and not force:
-        console.print(f"[dim]♻️ [阶段 1A] 复用已解析讲义: {docx_md_path.name}[/dim]")
-    else:
-        console.print("[bold blue]📄 [阶段 1A] 正在解析老师随堂 .docx 笔记...[/bold blue]")
-        docx_content = parse_docx_to_markdown(docx_path, docx_md_path)
-        console.print(
-            f"[green]✅ 讲义解析完成:[/green] {docx_md_path.name} ({len(docx_content):,} 字)"
-        )
+    docx_content = parse_materials_to_markdown([docx_path] if docx_path else [], docx_md_path)
+    console.print(f"讲义逐页检查完成，{len(docx_content):,} 字")
     status["stages"]["docx"] = {
         "done": True,
         "updated_at": now_iso(),
