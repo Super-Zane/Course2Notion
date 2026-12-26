@@ -35,7 +35,11 @@ if [[ -n "${C2N_BASE_RESOURCES:-}" ]]; then
 fi
 if [[ -d "$VENV_DIR" ]]; then
   echo "📦 正在将 Python 运行环境打包进 Course2Notion.app 内部..."
-  cp -R "$VENV_DIR" "$APP_PATH/Contents/Resources/app/.venv"
+  EMBEDDED_VENV="$APP_PATH/Contents/Resources/app/.venv"
+  cp -R "$VENV_DIR" "$EMBEDDED_VENV"
+  # The v4.7.1 archive included an unused second environment inside the first.
+  # Only touch the fresh bundle. Do not follow links into the base runtime.
+  rm -rf "$EMBEDDED_VENV/.venv"
   find "$APP_PATH/Contents/Resources/app/.venv" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 else
   echo "❌ 未找到 .venv，请先创建并安装 requirements.txt"
@@ -69,6 +73,14 @@ plutil -replace CFBundleDisplayName -string Course2Notion "$PY_PLIST"
 plutil -replace CFBundleIconFile -string AppIcon.icns "$PY_PLIST"
 cp "$ICON_ICNS" "$PYTHON_APP_DST/Contents/Resources/AppIcon.icns"
 codesign --force --deep --sign - "$PYTHON_APP_DST"
+
+# Keep the venv entry points inside the sealed bundle. The framework itself
+# uses its normal python.org install path; no absolute symlinks are shipped.
+for py in python python3 python3.13; do
+  rm -f "$EMBEDDED_VENV/bin/$py"
+  cp "$PYTHON_APP_DST/Contents/MacOS/Python" "$EMBEDDED_VENV/bin/$py"
+done
+test ! -d "$EMBEDDED_VENV/.venv"
 
 # 3. Bundle static ffmpeg/ffprobe if placed in ./bin/ (or symlink/copy local binaries for self-contained use)
 if [[ -f "$BIN_SRC/ffmpeg" ]]; then
