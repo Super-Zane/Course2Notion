@@ -16,13 +16,16 @@ def terms_in(text):
     return WORD.findall(unicodedata.normalize("NFC", text))
 
 
-def vocabulary(handout):
+def vocabulary(handout, cue=""):
+    """Prioritize locally visible stems, not a long generic prompt for every minute."""
     clean = "\n".join(line for line in handout.splitlines()
                       if not line.startswith(("#", ">", "<!", "|---")) and "待核实" not in line)
     count = Counter(w for w in terms_in(clean) if w.lower() not in
                     {"https","http","eine","dies","aber","dass","dann","nicht","oder",
                      "auch","noch","sind","sich","haben","werden","word","docx","text"})
-    return sorted(count, key=lambda w: (-int(bool(re.search("[äöüßÄÖÜ]", w))),
+    visible={w.casefold() for w in terms_in(cue)}
+    return sorted(count, key=lambda w: (-int(w.casefold() in visible),
+                                        -int(bool(re.search("[äöüßÄÖÜ]", w))),
                                         -min(count[w],4), -len(w), w))[:40]
 
 
@@ -124,7 +127,8 @@ def seconds(label):
     return n
 
 
-def audit(texts, duration, records, checks, kind, precision):
+def audit(texts, duration, records, checks, kind, precision, media=None):
+    from coverage_check import intervals, interval_line
     issues = list(precision.get("issues",[])) + list(checks.get("visual_issues",[]))
     for item in records:
         for page in item["review_pages"]:
@@ -142,9 +146,8 @@ def audit(texts, duration, records, checks, kind, precision):
         elif times!=sorted(times) or (duration and times[-1]>duration+1):
             issues.append("语音时间顺序或范围异常")
         elif not precision and duration:
-            for a,b in zip([0]+times,times+[duration]):
-                if b-a>120:
-                    issues.append(format_timestamp(a,True)+" 超过 2 分钟没有新语音时间标记，可能含静音")
+            checks["intervals"] = intervals(texts[1], duration, media)
+            issues.extend(interval_line(r) for r in checks["intervals"] if r["flag"])
         if not roles:
             issues.append("未取得可靠的说话人标签，请勿推断老师或学生身份")
         elif any("待核实" in t for t in roles.values()):
@@ -169,6 +172,8 @@ def audit(texts, duration, records, checks, kind, precision):
     lines = ["# 自动核验", "", overview, ""]
     if precision:
         lines.extend([f"语音 {precision['asr']} · 画面 {precision['vision']} · 本轮请求 {precision['calls']} 次，复用缓存 {precision['reused']} 次",""])
+    if precision and precision.get("escalated"):
+        lines.append(f"疑难段额外复核 {precision['escalated']} 次，无法一致时保留原文。")
     if issues:
         lines += ["## 优先关注", ""] + ["- "+i for i in issues[:3]]
         if len(issues)>3:
@@ -185,6 +190,9 @@ def audit(texts, duration, records, checks, kind, precision):
     else:
         lines.append("- 已检查讲义、时间标记、说话人标签和现有校对记录。未进行 OpenAI 多模态复验。")
     lines.append("- 时间覆盖不能证明每句话都识别正确，待核实项不纳入确定答案。")
+    if checks.get("intervals"):
+        lines += ["", "## 长时间段检查", "", "非静音时长按音量估计。长发言与低音量间隔保留在这里，不直接判定漏转。"]
+        lines += ["- "+interval_line(r) for r in checks["intervals"]]
     if fixed:
         lines += ["", "## 已校正", ""] + [
             f"- [{c['time']}] {c['source']}　{c['raw']} → {c['target']}　{'、'.join(c['evidence'])}"

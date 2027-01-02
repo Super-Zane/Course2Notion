@@ -30,7 +30,7 @@ class LibraryStateTests(unittest.TestCase):
         refresh = HTML_UI[HTML_UI.index('  async function refreshHistory()'):HTML_UI.index('  function renderHistory(')]
         js = """
         const assert=require('node:assert/strict');
-        let historyLoading=false, calls=0, timer, finish, shown;
+        let reviewing=true, historyLoading=false, calls=0, timer, finish, shown;
         const nodes={historyNotice:{},partLimit:{value:''},refreshLibrary:{},noResults:{}};
         const document={getElementById:k=>nodes[k]};
         const setTimeout=fn=>{timer=fn}, clearTimeout=()=>{timer=null};
@@ -40,6 +40,9 @@ class LibraryStateTests(unittest.TestCase):
         const window={pywebview:{api}};
         """ + refresh + """
         (async()=>{
+          await refreshHistory();
+          assert.equal(calls,0);
+          reviewing=false;
           const pending=refreshHistory();
           await refreshHistory();
           assert.equal(calls,1);
