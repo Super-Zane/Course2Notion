@@ -158,7 +158,7 @@ def build_delivery_package(
     checks["visual_issues"] = alerts
     checks["visual_counts"] = {"figures":figures, "scenes":scenes}
     report, overview, issues = audit(texts,total_duration,records,checks,kind,
-                                     precision_result["summary"] if precision_result else {})
+                                     precision_result["summary"] if precision_result else {}, status_data.get("source_video"))
     def archive(folder):
         (folder/"自动核验.md").write_text(report,encoding="utf-8")
         material_archive.archive(folder,sources,records,checks,ear_md_path,eye_md_path)

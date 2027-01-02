@@ -1,6 +1,6 @@
 #!/usr/bin/env zsh
 # Builds a 100% self-contained, relocatable macOS GUI App: Course2Notion.app
-# Optional: pass --dmg as 2nd arg to also generate Course2Notion-v5.1.0-arm64.dmg installer
+# Optional: pass --dmg as 2nd arg to also generate Course2Notion-v5.2.0-arm64.dmg installer
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -18,7 +18,7 @@ mkdir -p "$APP_PATH/Contents/Resources/app"
 mkdir -p "$APP_PATH/Contents/Resources/bin"
 
 # 1. Copy clean application source into bundle
-for pyfile in main.py gui_app.py config.py utils.py run_control.py output_names.py delivery_parts.py update_checker.py providers.py skills.py icloud_locator.py doc_parser.py page_ocr.py pdf_material.py visual_index.py lesson_review.py review_api.py quality.py precision.py material_archive.py media_processor.py ear_transcriber.py eye_analyzer.py exporter.py note_synthesizer.py notion_sync.py; do
+for pyfile in main.py gui_app.py config.py utils.py run_control.py output_names.py delivery_parts.py update_checker.py providers.py skills.py icloud_locator.py doc_parser.py page_ocr.py pdf_material.py visual_index.py lesson_review.py review_api.py quality.py coverage_check.py targeted.py precision.py material_archive.py media_processor.py ear_transcriber.py eye_analyzer.py exporter.py note_synthesizer.py notion_sync.py; do
   if [[ -f "$PROJECT_DIR/$pyfile" ]]; then
     cp "$PROJECT_DIR/$pyfile" "$APP_PATH/Contents/Resources/app/"
   fi
@@ -194,11 +194,13 @@ cat <<'PLIST' > "$APP_PATH/Contents/Info.plist"
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>5.1.0</string>
+  <string>5.2.0</string>
   <key>CFBundleVersion</key>
-  <string>28</string>
+  <string>29</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>读取已保存的课程，保存转录稿、核验报告和讲义原件。</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>CFBundleDocumentTypes</key>
@@ -235,12 +237,12 @@ echo "✅ 已打包独立版 Course2Notion.app: $APP_PATH"
 
 if [[ "$MAKE_DMG" == "--dmg" ]]; then
   DMG_STAGE="$PROJECT_DIR/work/_dmg_stage"
-  DMG_OUT="$OUT_DIR/Course2Notion-v5.1.0-arm64.dmg"
+  DMG_OUT="$OUT_DIR/Course2Notion-v5.2.0-arm64.dmg"
   rm -rf "$DMG_STAGE" "$DMG_OUT"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_PATH" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create -volname "Course2Notion v5.1.0" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+  hdiutil create -volname "Course2Notion v5.2.0" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
   rm -rf "$DMG_STAGE"
   echo "💿 已生成 macOS 安装包: $DMG_OUT"
 fi

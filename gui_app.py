@@ -38,6 +38,7 @@ import output_names as outnames
 import delivery_parts
 import page_ocr
 import precision
+import targeted
 import update_checker as updater
 from eye_analyzer import analyze_eye
 from media_processor import load_cached_manifest, process_audio_only, process_media
@@ -263,6 +264,9 @@ class Course2NotionAPI:
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
         self._queue_running = False
+        self._review_busy = False
+        self._review_stop = threading.Event()
+        self._review_progress = ""
         self._queue_paused = False
         self._paused_headline = ""
         self._gate: Optional[RunGate] = None
@@ -656,6 +660,8 @@ class Course2NotionAPI:
         if not self.staged_files:
             return {"ok": False, "error": "请先拖入至少一个视频、音频或讲义文件"}
 
+        if self._review_busy:
+            return {"ok":False,"error":"旧课复核中，请稍后重试"}
         if workflow not in ("standard","precision"):
             return {"ok":False,"error":"未知的转录模式"}
         if workflow == "precision" and any(f["kind"] in ("audio","video") for f in self.staged_files):
@@ -821,6 +827,8 @@ class Course2NotionAPI:
         """Put one failed task back to pending (keeping its cache/output folder)."""
         start_worker = False
         with self._lock:
+            if self._review_busy:
+                return {"ok":False,"error":"旧课复核中，请稍后重试"}
             task = next((q for q in self.queue if q["id"] == task_id), None)
             if task is None:
                 return {"ok": False, "error": "任务不存在（可能已被清空）"}
@@ -896,6 +904,8 @@ class Course2NotionAPI:
     ) -> Dict[str, Any]:
         """Enqueue staged files (if any) and start processing the batch queue."""
         self.settings = Settings.load()
+        if self._review_busy:
+            return {"ok":False,"error":"旧课复核中，请稍后重试"}
         if workflow not in ("standard","precision"):
             return {"ok":False,"error":"未知的转录模式"}
 
@@ -924,6 +934,8 @@ class Course2NotionAPI:
                 return enq
 
         with self._lock:
+            if self._review_busy:
+                return {"ok":False,"error":"旧课复核中，请稍后重试"}
             has_pending = any(eligible(q) for q in self.queue)
             if not has_pending:
                 return {"ok": False, "error": "队列中没有待处理的任务"}
@@ -1332,7 +1344,7 @@ class Course2NotionAPI:
     def install_update(self) -> Dict[str, Any]:
         """Download, stage, swap-in the new .app and relaunch it automatically."""
         with self._lock:
-            busy = self._queue_running or any(
+            busy = self._review_busy or self._queue_running or any(
                 q.get("status") in ("pending", "running", "paused") for q in self.queue
             )
         if busy:
@@ -1603,6 +1615,37 @@ class Course2NotionAPI:
         except OSError:
             return {"ok": False, "error": "课程目录暂时无法读取。请检查输出位置和磁盘连接后点刷新。"}
 
+    def review_progress(self):
+        return self._review_progress
+
+    def stop_review(self):
+        if self._review_busy:
+            self._review_stop.set()
+
+    def review_lessons(self, paths, cap, online=False):
+        with self._lock:
+            if self._queue_running or self._review_busy:
+                return dict(ok=False,error="已有任务在运行，请稍后操作")
+            self._review_busy = True
+            self._review_progress = "正在检查本机档案…"
+            self._review_stop.clear()
+        try:
+            if type(paths) is not list or not all(type(p) is str for p in paths):
+                raise ValueError("请先选择课程")
+            def update(msg):
+                self._review_progress = msg
+            result = targeted.run_batch(Settings.load(),paths,float(cap),online is True,
+                                         update,self._review_stop.is_set)
+            return dict(ok=True,calls=result['calls'],hits=result['hits'],held=result['held'],
+                        usd=result['usd'],count=len(result['courses']))
+        except (ValueError,RuntimeError) as exc:
+            return dict(ok=False,error=str(exc)[:180])
+        except Exception:
+            return dict(ok=False,error="请核对课件、原始识别记录和文件权限。旧稿未改，已完成的请求可复用。")
+        finally:
+            with self._lock:
+                self._review_busy = False
+
     def list_history(self, limit=None) -> List[Dict[str, Any]]:
         self.settings = Settings.load()
         out_root = self.settings.output_dir
@@ -1631,6 +1674,8 @@ class Course2NotionAPI:
                     "name": d.stem if d.is_file() else d.name,
                     "path": str(d),
                     "plan": plan,
+                    "can_review": bool(plan and (outnames.status_path(d).parent / "原始识别" / "核对记录.json").is_file()),
+                    "review": targeted.results(d) if plan else {},
                     "archive": str(outnames.status_path(d).parent / "原件") if st.get("archive_count") else "",
                     "receipt": str(outnames.status_path(d).parent / "原件清单.md") if "archive_count" in st else "",
                     "review_count": st.get("review_count",0),
@@ -1783,6 +1828,8 @@ class Course2NotionAPI:
             "chunk_minutes": str(self.settings.chunk_minutes),
             "max_merged_chars": str(self.settings.max_merged_chars),
             "precision_ready": bool(precision.credentials(self.settings)),
+            "precision_saved": bool(self.settings.precision_key.strip()),
+            "precision_verified": precision.verified_at(self.settings),
             "review_limit": self.settings.review_limit,
             "openai_base_url": self.settings.openai_base_url,
             "openai_model": self.settings.openai_model,
@@ -1798,6 +1845,8 @@ class Course2NotionAPI:
         }
 
     def save_settings(self, form: Dict[str, Any]) -> Dict[str, Any]:
+        if self._review_busy:
+            return dict(ok=False,error="复核中，请结束后再保存设置")
         try:
             updates = {
                 "EAR_PROVIDER": str(form.get("ear_provider", "assemblyai")).strip(),
@@ -2087,6 +2136,21 @@ HTML_UI = r"""<!DOCTYPE html>
   .library-tools label {display:flex;align-items:center;gap:6px}
   .library-tools .btn {height:31px}
   .library-tip {margin:0 20px 14px}
+  #checkPanel {background:#f5f7ff;border:1px solid #dfe4f6;border-radius:10px;padding:9px 14px;margin:0 20px 14px;font-size:12px;color:#435272;line-height:1.5}
+  #checkPanel summary {cursor:pointer;font-weight:650;color:#423ab9}
+  #checkPanel summary span {color:#65708b;font-weight:400;margin-left:10px}
+  #checkPanel p {margin:8px 0}
+  #reviewCourses,.review-controls,.review-links {display:flex;gap:6px 12px;flex-wrap:wrap;align-items:center}
+  #reviewCourses {margin:10px 0;max-height:140px;overflow:auto}
+  #reviewCourses label {cursor:pointer;display:flex;align-items:center;gap:4px;overflow-wrap:anywhere}
+  #reviewCourses input {width:auto;accent-color:#5145dd}
+  #batchCap {width:72px;font-size:13px;padding:5px}
+  #cancelReview[hidden] {display:none}
+  #reviewStatus {display:block;font-weight:550;color:#332e91;overflow-wrap:anywhere}
+  #reviewStatus:not(:empty) {margin-top:8px}
+  .review-links .audit-link {color:#3c37aa}
+  #keyState {font-size:12px;font-weight:500;line-height:1.5;color:#56627a}
+  #keyState[data-verified="yes"] {color:#107052}
   .library button:focus-visible,.library select:focus-visible,.library input:focus-visible {outline:3px solid #a5b4fc;outline-offset:2px}
   .lesson {border-top:1px solid #e6eaf1}
   .lesson:hover {background:#fafbff}
@@ -2298,6 +2362,18 @@ HTML_UI = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="library-tip">上传文件请点「完整 MD」。分次粘贴请按编号发到同一对话，复制后自动选中下一份。</div>
+      <details id="checkPanel">
+        <summary>复核旧课<span>复用转录缓存 · 保留原稿</span></summary>
+        <div id="reviewCourses"></div>
+        <div class="review-controls">
+          <button class="btn btn-secondary btn-xs" id="localReview" onclick="reviewSelected(false)">仅本机检查</button>
+          <label>本组累计上限（美元） <input id="batchCap" type="number" step="0.01" min="0.01" max="100" value="5"></label>
+          <button class="btn btn-primary btn-xs" id="cloudReview" onclick="reviewSelected(true)">用 OpenAI 复核所选课</button>
+          <button class="btn btn-secondary btn-xs" id="cancelReview" hidden onclick="this.disabled=true;window.pywebview.api.stop_review()">停止后续请求</button>
+        </div>
+        <p>本机检查发言间隔、身份线索及原件。云端会发送待核 PDF 页、每课最多 3 段 45 秒音频、抽帧及相关讲义节选。疑点另用 GPT-5.4 复核，每课最多加查 4 页。按同组课程和单课分别累计预留，实际费用以账单为准。</p>
+        <output id="reviewStatus" role="status"></output>
+      </details>
       <div id="historyNotice" role="status" class="library-tip" hidden></div>
       <div id="historyContainer"></div>
       <div id="noResults" hidden>未找到匹配的课程</div>
@@ -2374,10 +2450,11 @@ HTML_UI = r"""<!DOCTYPE html>
       </div>
 
       <div class="form-grid">
-        <div class="form-section-title">OpenAI 中德精校 · 仅选择精校时调用</div>
+        <div class="form-section-title">OpenAI 中德精校与旧课复核 · 按需调用</div>
         <div class="form-field">
           <label for="reviewKey">OpenAI 专用 API Key</label>
           <input id="reviewKey" type="password" autocomplete="off" placeholder="留空保留现有密钥">
+          <div id="keyState" role="status"></div>
           <label><input id="clearReviewKey" type="checkbox" style="width:auto"> 清除专用密钥</label>
         </div>
         <div class="form-field">
@@ -2503,7 +2580,8 @@ HTML_UI = r"""<!DOCTYPE html>
           </select>
         </div>
 
-        <div class="form-section-title">4. 可选：Notion API 一键同步 & 输出目录</div>
+        <div class="form-section-title">4. 可选 · Notion 同步与输出目录</div>
+        <div class="form-field full form-hint">同步会把选中的笔记新建为页面。需另行授权 Notion 集成并连接目标页。此操作不读取 Notion Skill，也不继承 ChatGPT 的连接。</div>
         <div class="form-field">
           <label>Notion Integration Token (NOTION_API_KEY)</label>
           <input type="password" class="secret-input" id="setNotionKey" placeholder="ntn_... 或 secret_..." />
@@ -3086,8 +3164,40 @@ HTML_UI = r"""<!DOCTYPE html>
     btn.setAttribute('aria-expanded',String(!node.hidden));
     btn.textContent=node.hidden?'更多 ▾':'收起 ▴';
   }
+  let reviewing=false;
+  async function reviewSelected(online) {
+    if(reviewing || historyLoading) return;
+    const output=document.getElementById('reviewStatus');
+    const selected=[...document.querySelectorAll('#reviewCourses input:checked')].map(c=>courses[Number(c.value)].path);
+    const cap=Number(document.getElementById('batchCap').value);
+    if(!selected.length) { output.textContent='请先勾选要复核的课程。';return; }
+    if(online && !(cap>0 && cap<=100)) { output.textContent='请输入 0.01 至 100 美元的总额度。';return; }
+    reviewing=true;
+    const stop=document.getElementById('cancelReview');
+    stop.disabled=stop.hidden=false;
+    const controls=document.querySelectorAll('#checkPanel input, #localReview, #cloudReview, #partLimit, #refreshLibrary');
+    controls.forEach(n=>n.disabled=true);
+    output.textContent='正在核对本机缓存…';
+    const api=window.pywebview.api;
+    const timer=setInterval(async()=>{
+      const msg=await api.review_progress();
+      if(reviewing && msg) output.textContent=msg;
+    },1500);
+    try {
+      const r=await api.review_lessons(selected,online?cap:5,online);
+      output.textContent=r.ok ? ('已复核 '+r.count+' 节 · '+(online?'复用 '+r.hits+' 次 · 新请求 '+r.calls+' 次 · 本次估算 $'+Number(r.usd).toFixed(4)+' · 本组累计预留 $'+Number(r.held).toFixed(2):'本机检查完成，未调用 API')) : r.error;
+    } catch(err) { output.textContent='复核中断，请检查已保存的进度。'; }
+    finally {
+      clearInterval(timer);
+      reviewing=false;
+      stop.hidden=true;
+      controls.forEach(n=>n.disabled=false);
+      await refreshHistory();
+      paintKeyState(await api.get_settings());
+    }
+  }
   async function refreshHistory() {
-    if (historyLoading) return;
+    if (reviewing || historyLoading) return;
     historyLoading=true;
     const notice=document.getElementById('historyNotice');
     const select=document.getElementById('partLimit');
@@ -3121,6 +3231,9 @@ HTML_UI = r"""<!DOCTYPE html>
   }
   function renderHistory(entries,cap) {
     courses=entries;
+    const choices=document.getElementById('reviewCourses');
+    if(choices) choices.innerHTML=entries.map((e,i)=>e.can_review?
+      `<label><input type="checkbox" value="${i}">${esc(e.name)}</label>`:'').join('') || '当前没有保留原始识别记录的课程。';
     const box=document.getElementById('historyContainer');
     const seconds=entries.reduce((n,e)=>n+Number(e.seconds||0),0);
     document.getElementById('totals').textContent=entries.length+' 节'+(seconds?' · '+Math.floor(seconds/3600)+' 小时 '+Math.floor(seconds%3600/60)+' 分钟':'');
@@ -3134,7 +3247,10 @@ HTML_UI = r"""<!DOCTYPE html>
       return `<article id="lesson-${i}" class="lesson">
         <div class="lesson-row">
           <div class="lesson-info">${docIcon}<div style="min-width:0"><div class="lesson-heading" title="${escapeAttr(e.name)}">${esc(e.name)}</div><div class="lesson-meta">${esc(meta)}</div>
-          ${e.audit?`<button class="audit-link ${e.review_count?'flagged':''}" title="${escapeAttr(e.summary)}" onclick="previewFile(courses[${i}].audit)">自动核验 · ${e.review_count?Number(e.review_count)+' 项待核实':'未发现异常'} ›</button>`:''}</div></div>
+          ${e.audit?`<button class="audit-link ${e.review_count?'flagged':''}" title="${escapeAttr(e.summary)}" onclick="previewFile(courses[${i}].audit)">自动核验 · ${e.review_count?Number(e.review_count)+' 项待核实':'未发现异常'} ›</button>`:''}
+          ${e.review && e.review.report?`<div class="review-links">
+          <button class="audit-link" onclick="previewFile(courses[${i}].review.report)">${esc(e.review.summary)} ›</button>
+          <button class="audit-link" title="在访达中选中含补充核验的整份文件" onclick="window.pywebview.api.open_in_finder(courses[${i}].review.enriched)">增强 MD ↗</button></div>`:''}</div></div>
           <div id="segments-${i}">${e.plan?'':'旧版目录'}</div>
           <div class="lesson-actions">
           ${e.plan?`<button id="send-${i}" class="btn btn-primary" onclick="deliveryAction(${i},'copy')">复制</button>
@@ -3475,9 +3591,17 @@ HTML_UI = r"""<!DOCTYPE html>
       document.getElementById('describeHandouts').checked=false;
     }
   }
+  function paintKeyState(s) {
+    const status=document.getElementById('keyState');
+    const verified=s.precision_verified;
+    status.dataset.verified=verified?'yes':'no';
+    const source=s.precision_saved?'专用密钥已保存':s.precision_ready?'使用现有 OpenAI 官方密钥':'尚未配置';
+    status.textContent=source+(s.precision_ready?(verified?' · API 验证通过于 '+verified:' · 尚未验证，首次成功调用后更新'):'');
+    document.getElementById('reviewKey').placeholder = s.precision_ready?'保存后隐藏，留空不变':'填写 OpenAI API Key';
+  }
   function showBudget(s) {
     document.getElementById('budgetHint').textContent = s.precision_ready ? '每课约 $'+s.review_limit+' 上限 · 设置' : '未配置 · 去设置';
-    document.getElementById('reviewKey').placeholder = s.precision_ready ? '密钥可用，留空不变' : '填写 OpenAI API Key';
+    paintKeyState(s);
     document.getElementById('reviewKey').value = '';
     document.getElementById('clearReviewKey').checked = false;
     document.getElementById('reviewLimit').value = s.review_limit;
@@ -3546,7 +3670,7 @@ HTML_UI = r"""<!DOCTYPE html>
       output_dir: document.getElementById('setOutputDir').value,
     });
     if(res.ok) showBudget(await window.pywebview.api.get_settings());
-    showToast(res.ok ? '✅ 设置已安全保存！' : ('❌ 保存失败：' + res.error));
+    showToast(res.ok ? '设置已保存到本机，专用密钥不回显' : ('❌ 保存失败：' + res.error));
   }
 
   const dz = document.getElementById('dropzone');
